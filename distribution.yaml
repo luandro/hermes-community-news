@@ -1,5 +1,5 @@
 name: community-news
-version: 0.2.0
+version: 0.2.1
 description: "Matinta — pt-BR community news bot: RSS/Google-News fetch, theme scoring, daily top-5 Telegram channel posts with audio summaries, weekly recap, accessibility pipeline, DM full-news delivery via one hardened MCP tool."
 hermes_requires: ">=0.12.0"
 author: "luandro"
