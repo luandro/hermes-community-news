@@ -10,9 +10,9 @@ import pathlib
 import tempfile
 from datetime import datetime, timezone
 
-from .util import ROOT
+from .util import runtime_root
 
-DEFAULT_STATE_DIR = ROOT / "state"
+DEFAULT_STATE_DIR = runtime_root() / "state"
 OFFSET_FILE = "reactions_offset"
 QUOTA_FILE = "dm_quota.json"
 DM_DAILY_LIMIT = 20

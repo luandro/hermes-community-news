@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import sys
 from datetime import timedelta
@@ -13,6 +14,9 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# Runtime paths are resolved at import; an ambient profile must not leak in.
+os.environ.pop("HERMES_HOME", None)
 
 from lib import db  # noqa: E402
 from lib.select import daily_window  # noqa: E402

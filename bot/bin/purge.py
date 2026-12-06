@@ -28,13 +28,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from lib import db  # noqa: E402
-from lib.util import iso_utc  # noqa: E402
+from lib.util import iso_utc, runtime_root  # noqa: E402
 
 RETENTION_DAYS = 30
 DEFAULT_DIRS = {
-    "audio": ROOT / "data" / "audio",
-    "raw": ROOT / "data" / "raw",
-    "text": ROOT / "data" / "text",
+    "audio": runtime_root() / "data" / "audio",
+    "raw": runtime_root() / "data" / "raw",
+    "text": runtime_root() / "data" / "text",
 }
 _CLEAR_COLUMNS = (
     "body = NULL",

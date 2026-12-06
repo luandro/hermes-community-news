@@ -1,6 +1,7 @@
 """SQLite access for the community-news pipeline.
 
-The database lives at ``db/news.sqlite`` by default.  Set ``CN_DB_PATH`` to
+The database lives at ``db/news.sqlite`` under
+``HERMES_HOME`` (else the repo) by default.  Set ``CN_DB_PATH`` to
 point somewhere else (tests and demos use this).  Connections are opened in
 WAL mode with foreign keys enabled, and the schema is created idempotently.
 
@@ -23,9 +24,9 @@ import pathlib
 import sqlite3
 from typing import Any
 
-from .util import ROOT
+from .util import runtime_root
 
-DEFAULT_DB_PATH = ROOT / "db" / "news.sqlite"
+DEFAULT_DB_PATH = runtime_root() / "db" / "news.sqlite"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (

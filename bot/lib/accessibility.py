@@ -31,7 +31,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 from . import extract, llm, state, tts, vision
-from .util import ROOT, iso_utc
+from .util import iso_utc, runtime_root
 
 log = logging.getLogger("accessibility")
 
@@ -41,7 +41,7 @@ STAGE_FAILED = "access_failed"
 # Older shortlisted items are left to ``process.py`` (which expires them) so
 # the fixed daily budget is spent on stories that can still be posted.
 CANDIDATE_RECENCY_HOURS = 36
-AUDIO_DIR = ROOT / "data" / "audio"
+AUDIO_DIR = runtime_root() / "data" / "audio"
 
 
 def _max_per_run() -> int:

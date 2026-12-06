@@ -16,6 +16,8 @@ import shutil
 import subprocess
 from typing import Any
 
+from .util import runtime_root
+
 try:  # pragma: no cover - exercised through mocks in tests
     import edge_tts
 except ImportError:  # pragma: no cover - graceful when the extra is absent
@@ -29,7 +31,7 @@ CONNECT_TIMEOUT = 10
 RECEIVE_TIMEOUT = 120
 DEADLINE_SECONDS = 180.0  # per chunk
 FFMPEG_TIMEOUT = 300
-AUDIO_DIR = pathlib.Path(__file__).resolve().parents[1] / "data" / "audio"
+AUDIO_DIR = runtime_root() / "data" / "audio"
 
 _logged_once: set[str] = set()
 

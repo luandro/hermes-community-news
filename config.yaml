@@ -20,4 +20,6 @@ mcp_servers:
     command: ${HERMES_HOME}/bot/.venv/bin/python
     args:
       - ${HERMES_HOME}/bot/bin/mcp_matinta.py
+    env:
+      HERMES_HOME: ${HERMES_HOME}
     timeout: 120

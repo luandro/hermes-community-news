@@ -8,6 +8,12 @@ from datetime import datetime, timedelta, timezone
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
+
+def runtime_root() -> pathlib.Path:
+    """Base for runtime data: ``$HERMES_HOME`` when set, else the repo."""
+    home = os.environ.get("HERMES_HOME")
+    return pathlib.Path(home) if home else ROOT
+
 # A browser string: some real sources (Mod_Security/Cloudflare) block bot UAs.
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
