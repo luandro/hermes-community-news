@@ -109,3 +109,57 @@ def test_hint_wins_even_when_llm_is_available(monkeypatch):
 
     assert region.classify("Manaus recebe evento", LONG_TEXT, llm=fake) == (1, 0.9)
     assert fake.calls == []
+
+
+def test_rio_branco_uruguai_is_not_a_hint():
+    assert region.classify("Lula e Orsi se reúnem em Rio Branco, Uruguai", "", llm=BoomLLM()) == (
+        0,
+        0.5,
+    )
+
+
+def test_manaus_is_still_a_hint():
+    assert region.classify("Manaus registra calor recorde", "", llm=BoomLLM()) == (1, 0.9)
+
+
+def test_ambiguous_term_needs_a_second_hint():
+    for title in ("Palmas vence o campeonato", "Belém recebe festival", "Boa Vista de Fora"):
+        assert region.classify(title, "", llm=BoomLLM()) == (0, 0.5), title
+
+
+def test_two_ambiguous_terms_confirm_each_other():
+    assert region.classify("Rio Branco, no Acre, tem cheia", "", llm=BoomLLM()) == (1, 0.9)
+    assert region.classify("Rio Branco (AC) tem cheia", "", llm=BoomLLM()) == (1, 0.9)
+
+
+def test_lowercase_state_words_are_not_codes():
+    assert region.classify("o que eu to fazendo am ma pa", "", llm=BoomLLM()) == (0, 0.5)
+
+
+def test_reset_region_cache_clears_only_recent_rows(conn, add_source, add_article, window_point):
+    from bin import reset_region_cache
+
+    source = add_source()
+    recent = add_article(
+        source, "recente", region_amazon=1, region_conf=0.9,
+        first_seen_at=window_point,
+    )
+    old = add_article(
+        source, "antigo", region_amazon=1, region_conf=0.9,
+        first_seen_at="2020-01-01T00:00:00+00:00",
+    )
+
+    assert reset_region_cache.run(conn) == 1
+    rows = {
+        row["id"]: row["region_amazon"]
+        for row in conn.execute("SELECT id, region_amazon FROM articles")
+    }
+    assert rows[recent] is None
+    assert rows[old] == 1
+
+
+def test_lone_ambiguous_hint_falls_through_to_llm(monkeypatch):
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    fake = FakeLLM({"amazon_region": 0, "confidence": 0.9})
+    assert region.classify("Rio Branco, Uruguai", LONG_TEXT, llm=fake) == (0, 0.9)
+    assert len(fake.calls) == 1

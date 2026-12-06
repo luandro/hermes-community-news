@@ -391,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
     conn = db.connect()
     try:
         try:
-            config.seed_from_yaml(conn)
+            config.seed_from_yaml(conn, prune=True)
         except FileNotFoundError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1

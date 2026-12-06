@@ -10,6 +10,7 @@ sources.yaml::
         type: rss                 # optional, default "rss"
         gnews_domain: x.org       # type: gnews only; replaces "url"
         rank: 5                   # 1-5, 5 = most trusted
+        regional: true            # optional; passes the CN_REGION_GATE allowlist
 
 themes.yaml::
 
@@ -159,9 +160,15 @@ def load_sources(path: str | os.PathLike[str] | None = None) -> list[dict]:
                 "url": url,
                 "type": str(item.get("type") or "rss"),
                 "rank": rank,
+                "regional": item.get("regional") is True,
             }
         )
     return cleaned
+
+
+def regional_source_names(path: str | os.PathLike[str] | None = None) -> set[str]:
+    """Names of sources flagged ``regional: true`` (the region-gate allowlist)."""
+    return {s["name"] for s in load_sources(path) if s["regional"]}
 
 
 def load_themes(path: str | os.PathLike[str] | None = None) -> list[dict]:
@@ -202,7 +209,8 @@ def seed_sources(conn, sources: list[dict]) -> int:
             ON CONFLICT(url) DO UPDATE SET
                 name = excluded.name,
                 type = excluded.type,
-                rank = excluded.rank
+                rank = excluded.rank,
+                active = 1
             """,
             source,
         )
@@ -230,22 +238,55 @@ def seed_themes(conn, themes: list[dict]) -> int:
     return len(themes)
 
 
+def prune_stale(conn, sources: list[dict], themes: list[dict]) -> tuple[int, int]:
+    """Make the DB match the YAML: delete absent themes, deactivate absent sources.
+
+    Themes not in ``themes`` are deleted together with their ``article_themes``
+    rows (``feedback_mult`` of kept themes is untouched).  Sources not in
+    ``sources`` get ``active = 0``; they are kept so articles stay joinable.
+    Returns ``(themes_deleted, sources_deactivated)``.
+    """
+    theme_names = [t["name"] for t in themes]
+    marks = ",".join("?" for _ in theme_names)
+    where = f"WHERE name NOT IN ({marks})" if theme_names else ""
+    stale = [
+        row[0]
+        for row in conn.execute(f"SELECT id FROM themes {where}", theme_names)
+    ]
+    for theme_id in stale:
+        conn.execute("DELETE FROM article_themes WHERE theme_id = ?", (theme_id,))
+        conn.execute("DELETE FROM themes WHERE id = ?", (theme_id,))
+    urls = [s["url"] for s in sources]
+    marks = ",".join("?" for _ in urls)
+    where = f"WHERE active != 0 AND url NOT IN ({marks})" if urls else "WHERE active != 0"
+    cursor = conn.execute(f"UPDATE sources SET active = 0 {where}", urls)
+    deactivated = cursor.rowcount
+    conn.commit()
+    return len(stale), deactivated
+
+
 def seed_from_yaml(
     conn,
     sources_file: str | os.PathLike[str] | None = None,
     themes_file: str | os.PathLike[str] | None = None,
+    *,
+    prune: bool = False,
 ) -> tuple[int, int]:
-    """Upsert sources and themes from YAML into ``conn``."""
+    """Upsert sources and themes from YAML into ``conn`` (``prune``: also drop stale)."""
     sources = load_sources(sources_file)
     themes = load_themes(themes_file)
-    return seed_sources(conn, sources), seed_themes(conn, themes)
+    counts = seed_sources(conn, sources), seed_themes(conn, themes)
+    if prune:
+        n_themes, n_sources = prune_stale(conn, sources, themes)
+        print(f"pruned {n_themes} themes, deactivated {n_sources} sources")
+    return counts
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     conn = db.connect()
     try:
-        n_sources, n_themes = seed_from_yaml(conn)
+        n_sources, n_themes = seed_from_yaml(conn, prune="--prune" in argv)
     finally:
         conn.close()
     print(f"seeded {n_sources} sources, {n_themes} themes from config/")

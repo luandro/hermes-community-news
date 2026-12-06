@@ -100,7 +100,7 @@ def test_config_builds_gnews_url(tmp_path):
     path = tmp_path / "s.yaml"
     path.write_text("sources:\n - {name: Vox, type: gnews, gnews_domain: amazoniavox.com, rank: 3}\n")
     assert config.load_sources(path) == [
-        {"name": "Vox", "url": gnews.feed_url("amazoniavox.com"), "type": "gnews", "rank": 3}
+        {"name": "Vox", "url": gnews.feed_url("amazoniavox.com"), "type": "gnews", "rank": 3, "regional": False}
     ]
 
 

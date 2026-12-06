@@ -8,7 +8,7 @@ A complete [Hermes Agent](https://hermes-agent.nousresearch.com) profile: a pt-B
 hermes profile install github.com/luandro/hermes-community-news --alias matinta
 ```
 
-Cron jobs install **paused**. Fill in `.env`, set up the bot venv, then resume them.
+Cron jobs install **paused**. Fill in `.env`, set up the bot venv, then resume them. Selection is Amazon-regional by default (hard gate, `CN_REGION_GATE=1` shipped on).
 
 ## Setup
 

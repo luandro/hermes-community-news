@@ -599,3 +599,114 @@ def test_dry_run_does_not_run_accessibility(
 
     assert post_daily.main(["--dry-run"]) == 0
     assert calls == []
+
+
+def test_select_daily_skips_inactive_sources(
+    conn, add_source, add_theme, add_article, add_article_theme, window_point
+):
+    live = add_source(rank=5)
+    dead = add_source(rank=5)
+    conn.execute("UPDATE sources SET active = 0 WHERE id = ?", (dead,))
+    conn.commit()
+    theme = add_theme("T1")
+    kept = _shortlisted(add_article, add_article_theme, live, "vivo", 0.5, theme, window_point)
+    _shortlisted(add_article, add_article_theme, dead, "morto", 0.9, theme, window_point)
+
+    assert [i["id"] for i in select_daily(conn)] == [kept]
+
+
+def test_select_daily_returns_nothing_when_no_candidates(conn):
+    assert select_daily(conn) == []
+
+
+def test_post_daily_prints_line_when_period_already_claimed(
+    conn, add_source, add_theme, add_article, add_article_theme, window_point, monkeypatch, capsys
+):
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    monkeypatch.setenv("CN_CHANNEL_ID", "-100123")
+    source = add_source(rank=5)
+    theme = add_theme("T1")
+    art = add_article(source, "novo", stage="shortlisted", score=1.0, first_seen_at=window_point)
+    add_article_theme(art, theme, 1.0)
+    _start, _end, period = daily_window()
+    claim_post(conn, "daily", period, "-100123")
+    conn.execute("UPDATE posts SET status = 'sent'")
+    conn.commit()
+    sent = []
+    monkeypatch.setattr(post_daily.telegram, "send_message", lambda *a: sent.append(a) or "1")
+
+    assert post_daily.main([]) == 0
+    assert sent == []
+    assert f"already posted today (period {period})" in capsys.readouterr().out
+
+
+def test_post_daily_passes_regional_allowlist(conn, monkeypatch):
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    seen = {}
+    monkeypatch.setattr(
+        post_daily, "select_daily", lambda *a, **kw: seen.update(kw) or []
+    )
+
+    assert post_daily.main(["--dry-run"]) == 0
+    assert "Sumauma" in seen["regional_sources"]
+    assert "Mídia Indígena" not in seen["regional_sources"]
+
+
+def test_post_daily_reports_posted_items(
+    conn, add_source, add_theme, add_article, add_article_theme, window_point,
+    monkeypatch, capsys,
+):
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    monkeypatch.setenv("CN_CHANNEL_ID", "-100123")
+    monkeypatch.setattr(post_daily.time, "sleep", lambda _seconds: None)
+
+    source = add_source(rank=5)
+    theme = add_theme("T1")
+    art = add_article(
+        source, "Manchete", stage="shortlisted", score=1.0, first_seen_at=window_point
+    )
+    add_article_theme(art, theme, 1.0)
+    monkeypatch.setattr(
+        post_daily.telegram, "send_message", lambda *a, **k: "77"
+    )
+
+    assert post_daily.main([]) == 0
+    output = capsys.readouterr().out
+    assert "posted 1 items (message ids 77)" in output
+
+
+def test_post_daily_reports_empty_selection(
+    conn, monkeypatch, capsys
+):
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    monkeypatch.setenv("CN_CHANNEL_ID", "-100123")
+
+    assert post_daily.main([]) == 0
+    assert "no qualifying items today (gate excluded 0)" in capsys.readouterr().out
+
+
+def test_post_daily_reports_gate_excluded_count(
+    conn, add_source, add_theme, add_article, add_article_theme, window_point,
+    monkeypatch, tmp_path, capsys,
+):
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    monkeypatch.setenv("CN_CHANNEL_ID", "-100123")
+    monkeypatch.setenv("CN_REGION_GATE", "1")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+
+    source = add_source(name="National", rank=5)
+    theme = add_theme("T1")
+    art = add_article(
+        source, "nacional", stage="shortlisted", score=0.9,
+        first_seen_at=window_point, region_amazon=0, region_conf=0.5,
+    )
+    add_article_theme(art, theme, 1.0)
+
+    assert post_daily.main([]) == 0
+    output = capsys.readouterr().out
+    assert "no qualifying items today (gate excluded 1)" in output

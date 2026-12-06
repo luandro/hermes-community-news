@@ -2,7 +2,9 @@
 
 Order of decisions:
 
-1. Keyword hints (states, cities, biome terms) -> ``(1, 0.9)``, no LLM.
+1. Keyword hints -> ``(1, 0.9)``, no LLM.  Unambiguous terms (biome, Manaus,
+   Rondônia...) need one hit; ambiguous ones (Rio Branco, Palmas, Acre...) need two different ones, else the text goes on to the
+   LLM / unknown.
 2. Text shorter than 200 characters -> ``(0, 0.5)``, no LLM.
 3. ``ZAI_API_KEY`` missing -> ``(0, 0.5)`` and a single log line.
 4. Otherwise ask the LLM for ``{"amazon_region": 0|1, "confidence": float}``.
@@ -29,6 +31,7 @@ MAX_BODY_CHARS = 4_000
 
 # Full words / multi-word phrases are matched with word boundaries so that
 # e.g. "acre" does not fire inside "acredita".
+# Unambiguous: one hit is enough.
 HINT_TERMS = (
     "amazonia",
     "amazonico",
@@ -39,25 +42,35 @@ HINT_TERMS = (
     "amapa",
     "rondonia",
     "roraima",
+    "manaus",
+    "porto velho",
+    "macapa",
+    "estado do para",
+)
+# Ambiguous: also a town elsewhere (Rio Branco, Uruguai), a common word
+# ("no para"), or a state that is only partly Amazon.  Needs a second,
+# different hint; a lone one falls through to the LLM / unknown.
+AMBIGUOUS_HINT_TERMS = (
     "tocantins",
     "mato grosso",
     "maranhao",
     "acre",
-    "manaus",
     "belem",
-    "porto velho",
     "rio branco",
-    "macapa",
     "boa vista",
     "palmas",
-    "estado do para",
     "no para",
     "do para",
 )
-STATE_CODES = ("ac", "am", "ap", "pa", "ro", "rr", "to", "mt", "ma")
+# State codes count only in UPPER case ("PA", "AC"): lowercase "to", "am",
+# "ma", "pa" are ordinary words.
+STATE_CODES = ("AC", "AM", "AP", "PA", "RO", "RR", "TO", "MT", "MA")
 
 _HINT_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(term) for term in HINT_TERMS) + r")\b"
+)
+_AMBIGUOUS_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(term) for term in AMBIGUOUS_HINT_TERMS) + r")\b"
 )
 _STATE_RE = re.compile(r"\b(?:" + "|".join(STATE_CODES) + r")\b")
 
@@ -80,7 +93,11 @@ def _normalize(text: str | None) -> str:
 
 def _has_hint(text: str) -> bool:
     normalized = _normalize(text)
-    return bool(_HINT_RE.search(normalized) or _STATE_RE.search(normalized))
+    if _HINT_RE.search(normalized):
+        return True
+    if _STATE_RE.search(strip_accents(text)):
+        return True
+    return len(set(_AMBIGUOUS_RE.findall(normalized))) >= 2
 
 
 def _log_no_key_once() -> None:

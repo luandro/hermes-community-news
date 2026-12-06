@@ -19,7 +19,8 @@ themes:
     weight: 1.5
     keywords: ["gênero", "genero", "mulher", "mulheres", "feminicídio",
                "feminicidio", "violência doméstica", "violencia domestica",
-               "machismo", "feminista", "lgbt", "trans", "transexual",
+               "machismo", "feminista", "lgbt", "pessoa trans", "pessoas trans",
+               "mulher trans", "mulheres trans", "transexual",
                "equidade", "violência contra"]
 
   - name: "Protestos"
@@ -30,6 +31,13 @@ themes:
                "marcha"]
 
   # Relevância 3
+  - name: "Amazônia"
+    weight: 1.5
+    # 2026-12-06: old demo theme kept at user request, deduped —
+    # "terra(s) indígena(s)" → Protocolo territorial, "garimpo" → Garimpo
+    # ilegal, city names (manaus/belém) → region hints, not theme keywords.
+    keywords: ["amazônia", "amazonia", "amazonas", "desmatamento",
+               "floresta", "florestas", "madeira ilegal", "bioma", "açaí"]
   - name: "Garimpo ilegal"
     weight: 1.35
     keywords: ["garimpo", "garimpeiro", "garimpeiros", "ouro ilegal",
@@ -43,6 +51,15 @@ themes:
                "arte indigena", "festa tradicional", "cultura popular",
                "quilombola", "ribeirinho", "ribeirinhos", "caboclo",
                "povos tradicionais", "comunidades tradicionais"]
+
+  - name: "Meio Ambiente e Clima"
+    weight: 1.35
+    # 2026-12-06: old demo theme kept at user request, deduped —
+    # "queimada(s)"/"incêndio" → Incêndios, "biodiversidade" → Belezas
+    # naturais; bare "rio"/"rios" dropped (matched "Rio de Janeiro" /
+    # "Rio Branco, Uruguai" — root cause of the whale false pick).
+    keywords: ["meio ambiente", "clima", "climático", "poluição", "água",
+               "seca", "enchente", "espécies", "ambiental"]
 
   # Relevância 2
   - name: "Protocolo territorial"
@@ -69,6 +86,13 @@ themes:
     keywords: ["turismo de base comunitária", "turismo comunitário",
                "turismo comunitario", "ecoturismo", "turismo rural",
                "turismo sustentável", "turismo sustentavel"]
+
+  - name: "Vida na Comunidade"
+    weight: 1.2
+    # 2026-12-06: old demo theme kept at user request, deduped —
+    # "ribeirinho(s)" and "populações tradicionais" → Cultura tradicional.
+    keywords: ["comunidade", "comunidades", "saúde", "escola", "escolas",
+               "educação", "aldeia", "aldeias", "família", "moradia"]
 
   # Relevância 1
   - name: "Incêndios"
@@ -101,3 +125,12 @@ themes:
                "protecao territorial", "guarda comunitária", "guarda comunitaria",
                "segurança alimentar", "seguranca alimentar", "defesa do território",
                "defesa do territorio", "agentes comunitários", "agentes comunitarios"]
+
+  - name: "Economia Regional"
+    weight: 1.0
+    # 2026-12-06: old demo theme kept at user request, deduped —
+    # ultra-generic "economia/mercado/trabalho/produção" dropped (they
+    # scored unrelated national stories like the India PM piece).
+    keywords: ["sociobioeconomia", "extrativismo", "crédito", "renda",
+               "agricultura"]
+

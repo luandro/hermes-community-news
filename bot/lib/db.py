@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS sources (
     last_ok_at    TEXT,
     etag          TEXT,
     last_modified TEXT,
-    user_agent    TEXT               -- UA that last worked; NULL = default
+    user_agent    TEXT,              -- UA that last worked; NULL = default
+    active        INT DEFAULT 1      -- 0 = dropped from sources.yaml (seed --prune)
 );
 
 CREATE TABLE IF NOT EXISTS gnews_links (
@@ -240,6 +241,8 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     source_columns = {row[1] for row in conn.execute("PRAGMA table_info(sources)")}
     if "user_agent" not in source_columns:
         conn.execute("ALTER TABLE sources ADD COLUMN user_agent TEXT")
+    if "active" not in source_columns:
+        conn.execute("ALTER TABLE sources ADD COLUMN active INT DEFAULT 1")
     _migrate_reactions(conn)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_articles_message_id "

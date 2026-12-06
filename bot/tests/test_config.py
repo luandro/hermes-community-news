@@ -132,6 +132,38 @@ def test_repo_templates_are_valid():
         assert all(isinstance(keyword, str) and keyword.strip() for keyword in theme["keywords"])
 
 
+def test_load_sources_reads_regional_flag(tmp_path):
+    path = _write(
+        tmp_path / "sources.yaml",
+        """
+sources:
+  - name: Regional
+    url: https://regional.test/feed.xml
+    rank: 3
+    regional: true
+  - name: National
+    url: https://national.test/feed.xml
+    rank: 3
+""",
+    )
+    sources = config.load_sources(path)
+    assert [source["regional"] for source in sources] == [True, False]
+    assert config.regional_source_names(path) == {"Regional"}
+
+
+def test_repo_regional_allowlist_skips_national_outlets():
+    names = config.regional_source_names()
+    assert {
+        "Sumauma",
+        "Amazônia Vox",
+        "Tapajós de Fato",
+        "InfoAmazonia",
+        "Jornal Varadouro",
+    } <= names
+    assert "Mídia Indígena" not in names
+    assert "Mongabay Brasil" not in names
+
+
 def test_demo_sources_are_valid():
     sources = config.load_sources(config.ROOT / "config" / "sources.demo.yaml")
     assert len(sources) == 3
@@ -266,3 +298,104 @@ def test_profile_env_hermes_home_without_env_does_not_fall_back(
 
     with pytest.raises(RuntimeError, match="CN_BOT_TOKEN"):
         config.bot_token()
+
+
+def _prune_files(tmp_path):
+    sources_file = _write(
+        tmp_path / "sources.yaml",
+        """
+sources:
+  - name: Keep
+    url: https://example.test/keep.xml
+    rank: 3
+""",
+    )
+    themes_file = _write(
+        tmp_path / "themes.yaml",
+        """
+themes:
+  - name: Keep Theme
+    weight: 1.0
+    keywords: ["keep"]
+""",
+    )
+    return sources_file, themes_file
+
+
+def test_seed_without_prune_keeps_stale_rows(conn, add_source, add_theme, tmp_path):
+    add_source(name="Old", url="https://example.test/old.xml")
+    add_theme("Old Theme")
+    sources_file, themes_file = _prune_files(tmp_path)
+    config.seed_from_yaml(conn, sources_file, themes_file)
+    assert conn.execute("SELECT COUNT(*) FROM themes").fetchone()[0] == 2
+    assert conn.execute("SELECT active FROM sources WHERE name='Old'").fetchone()[0] == 1
+
+
+def test_prune_removes_absent_themes_and_rows_keeps_multipliers(
+    conn, add_source, add_theme, add_article, add_article_theme, tmp_path
+):
+    source = add_source(name="Old", url="https://example.test/old.xml")
+    stale = add_theme("Stale Theme")
+    kept = add_theme("Keep Theme", feedback_mult=1.3)
+    article = add_article(source, "x")
+    add_article_theme(article, stale, 1.0)
+    add_article_theme(article, kept, 0.5)
+    sources_file, themes_file = _prune_files(tmp_path)
+
+    config.seed_from_yaml(conn, sources_file, themes_file, prune=True)
+
+    names = [r["name"] for r in conn.execute("SELECT name FROM themes")]
+    assert names == ["Keep Theme"]
+    assert conn.execute("SELECT feedback_mult FROM themes").fetchone()[0] == 1.3
+    rows = conn.execute("SELECT theme_id FROM article_themes").fetchall()
+    assert [r[0] for r in rows] == [kept]
+
+
+def test_prune_deactivates_absent_sources_without_deleting(conn, add_source, tmp_path):
+    old = add_source(name="Old", url="https://example.test/old.xml")
+    sources_file, themes_file = _prune_files(tmp_path)
+
+    config.seed_from_yaml(conn, sources_file, themes_file, prune=True)
+
+    assert conn.execute("SELECT active FROM sources WHERE id=?", (old,)).fetchone()[0] == 0
+    assert conn.execute("SELECT active FROM sources WHERE name='Keep'").fetchone()[0] == 1
+
+    # re-adding to the yaml reactivates it
+    _write(
+        sources_file,
+        "sources:\n  - name: Old\n    url: https://example.test/old.xml\n    rank: 3\n",
+    )
+    config.seed_from_yaml(conn, sources_file, themes_file)
+    assert conn.execute("SELECT active FROM sources WHERE id=?", (old,)).fetchone()[0] == 1
+
+
+def test_prune_keeps_repo_themes_one_to_four(conn, add_theme):
+    """The four demo-era themes now live in themes.yaml and must survive prune."""
+    add_theme("Legacy Demo Theme")
+
+    config.seed_from_yaml(
+        conn, config.DEFAULT_SOURCES, config.DEFAULT_THEMES, prune=True
+    )
+
+    names = {row["name"] for row in conn.execute("SELECT name FROM themes")}
+    assert {
+        "Amazônia",
+        "Meio Ambiente e Clima",
+        "Vida na Comunidade",
+        "Economia Regional",
+    } <= names
+    assert "Legacy Demo Theme" not in names
+
+
+_real = config.db.connect
+
+
+def test_main_prune_flag(tmp_path, monkeypatch, add_source, conn):
+    add_source(name="Old", url="https://example.test/old.xml")
+    sources_file, themes_file = _prune_files(tmp_path)
+    monkeypatch.setenv("CN_SOURCES_YAML", str(sources_file))
+    monkeypatch.setenv("CN_THEMES_YAML", str(themes_file))
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    monkeypatch.setattr(config.db, "connect", lambda *a, **k: _real(path))
+    assert config.main(["--prune"]) == 0
+    assert conn.execute("SELECT active FROM sources WHERE name='Old'").fetchone()[0] == 0

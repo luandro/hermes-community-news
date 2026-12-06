@@ -53,15 +53,24 @@ def theme_match(text: str | None, keywords: list[str]) -> float:
     haystack = normalize_title(text)
     if not haystack:
         return 0.0
+    needles = {normalize_title(k) for k in keywords}
+    needles.discard("")
+    # Longest first; text already claimed by a longer hit cannot count again
+    # ("mulheres" must not also hit "mulher"; "gênero"/"genero" are one needle).
+    claimed: list[tuple[int, int]] = []
     hits = 0
-    for keyword in keywords:
-        needle = normalize_title(keyword)
-        if not needle:
-            continue
+    for needle in sorted(needles, key=lambda n: (-len(n), n)):
         if len(needle) <= 3:
-            if re.search(rf"\b{re.escape(needle)}\b", haystack):
-                hits += 1
-        elif needle in haystack:
+            pattern = rf"\b{re.escape(needle)}\b"
+        else:
+            pattern = re.escape(needle)
+        found = False
+        for m in re.finditer(pattern, haystack):
+            if any(m.start() < e and s < m.end() for s, e in claimed):
+                continue
+            claimed.append((m.start(), m.end()))
+            found = True
+        if found:
             hits += 1
     return min(1.0, 0.5 * hits)
 

@@ -50,3 +50,25 @@ def test_long_keywords_still_match_inflections():
 
 def test_strip_html():
     assert strip_html("<p>Hello&nbsp;<b>world</b></p>") == "Hello world"
+
+
+def test_accent_pair_counts_once():
+    assert theme_match("Debate sobre gênero", ["gênero", "genero"]) == 0.5
+
+
+def test_nested_needle_counts_once():
+    assert theme_match("Mulheres protestam", ["mulher", "mulheres"]) == 0.5
+    # a distinct second hit still saturates
+    assert theme_match("Mulheres em greve", ["mulher", "mulheres", "greve"]) == 1.0
+
+
+def test_trans_does_not_match_transporte():
+    import yaml
+    from pathlib import Path
+
+    themes = yaml.safe_load(
+        (Path(__file__).resolve().parent.parent / "config" / "themes.yaml").read_text()
+    )["themes"]
+    kws = next(t for t in themes if t["name"] == "Gênero")["keywords"]
+    assert theme_match("Transporte público e transição energética", kws) == 0.0
+    assert theme_match("Direitos de pessoas trans", kws) == 0.5

@@ -3,7 +3,7 @@
 
 The period is claimed in the ``posts`` table *before* any message is sent, so
 two concurrent runs cannot double-post: the second insert hits
-UNIQUE(kind, period) and exits 0 silently.
+UNIQUE(kind, period) and exits 0 after printing one line.
 
 Usage::
 
@@ -27,7 +27,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib import accessibility, db, llm, telegram  # noqa: E402
+from lib import accessibility, config, db, llm, telegram  # noqa: E402
 from lib.select import claim_post, daily_window, finish_post, select_daily  # noqa: E402
 from lib.util import iso_utc  # noqa: E402
 
@@ -131,6 +131,15 @@ def _refresh_items(conn, items: list[dict[str, Any]]) -> None:
             item.update(dict(row))
 
 
+def _regional_sources() -> set[str]:
+    """Region-gate allowlist from sources.yaml; empty if the file is unusable."""
+    try:
+        return config.regional_source_names()
+    except (OSError, ValueError) as exc:
+        log.warning("cannot read regional allowlist: %s", exc)
+        return set()
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="[post_daily] %(message)s")
     parser = argparse.ArgumentParser(description="Post the daily digest.")
@@ -143,9 +152,17 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(timezone.utc)
     start_iso, end_iso, period = daily_window(now)
 
+    stats: dict[str, int] = {}
     conn = db.connect()
     try:
-        items = select_daily(conn, start_iso, end_iso, limit=args.limit)
+        items = select_daily(
+            conn,
+            start_iso,
+            end_iso,
+            limit=args.limit,
+            regional_sources=_regional_sources(),
+            stats=stats,
+        )
 
         # Accessibility is guaranteed at post time: process everything that is
         # still shortlisted before any message is sent.  Dry-run must not call
@@ -169,12 +186,17 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         if not items:
-            print(f"daily {period}: no shortlisted articles in window; nothing sent")
+            print(
+                "no qualifying items today "
+                f"(gate excluded {stats.get('region_excluded', 0)})"
+            )
             return 0
 
         post_id = claim_post(conn, "daily", period, chat_id)
         if post_id is None:
-            # Another run already claimed this period: silent no-op.
+            # Another run already claimed this period; say so (cron log must
+            # never be empty).
+            print(f"already posted today (period {period})")
             return 0
 
         message_ids: list[str] = []
@@ -211,7 +233,8 @@ def main(argv: list[str] | None = None) -> int:
         finish_post(
             conn, post_id, "sent", message_ids[-1] if message_ids else None
         )
-        print(f"daily {period}: sent {len(message_ids)} item(s) to {chat_id}")
+        ids = ", ".join(message_ids) if message_ids else "none"
+        print(f"posted {len(message_ids)} items (message ids {ids})")
         return 0
     finally:
         conn.close()

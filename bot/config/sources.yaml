@@ -20,12 +20,14 @@ sources:
     url: "https://sumauma.com/feed/"
     type: rss
     rank: 4
+    regional: true
 
   # Relevância 3
   - name: "Amazônia Vox"
     type: gnews
     gnews_domain: amazoniavox.com
     rank: 3
+    regional: true
 
   - name: "Deutsche Welle Brasil"
     url: "https://rss.dw.com/rdf/rss-br-all"
@@ -36,11 +38,13 @@ sources:
     url: "https://www.tapajosdefato.com.br/rss.xml"
     type: rss
     rank: 3
+    regional: true
 
   - name: "InfoAmazonia"
     url: "https://infoamazonia.org/feed/"
     type: rss
     rank: 3
+    regional: true
 
   - name: "CNN Brasil"
     url: "https://www.cnnbrasil.com.br/feed/"
@@ -88,6 +92,7 @@ sources:
     url: "https://ovaradouro.com.br/rss/"
     type: rss
     rank: 1
+    regional: true
 
   - name: "Intercept Brasil"
     url: "https://www.intercept.com.br/feed/"

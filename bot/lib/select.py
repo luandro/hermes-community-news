@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from .util import iso_utc, parse_iso
+from .util import iso_utc, parse_iso, runtime_root
 
 try:  # Python 3.9+
     from zoneinfo import ZoneInfo
@@ -132,6 +134,60 @@ def select_articles(
     )
 
 
+REGION_PASS_CONF = 0.7      # non-regional sources: need region_amazon=1 at >= this
+REGION_NATIONAL_CONF = 0.8  # regional sources: dropped only if 0 at >= this
+REGION_LOG_MIN_SCORE = 0.5  # excluded items at/above this are logged for review
+
+
+def region_gate_enabled() -> bool:
+    return os.environ.get("CN_REGION_GATE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _region_ok(row, regional: bool) -> bool:
+    region, conf = row["region_amazon"], row["region_conf"]
+    if regional:
+        return not (region == 0 and (conf or 0.0) >= REGION_NATIONAL_CONF)
+    return region == 1 and (conf or 0.0) >= REGION_PASS_CONF
+
+
+def _log_region_excluded(rows, now: datetime) -> None:
+    """Append excluded high-score items to the day's review file (no duplicates)."""
+    rows = [r for r in rows if (r["score"] or 0.0) >= REGION_LOG_MIN_SCORE]
+    if not rows:
+        return
+    day = now.astimezone(local_tz()).date().isoformat()
+    path = runtime_root() / "review" / f"region-excluded-{day}.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        seen: set[int] = set()
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    seen.add(json.loads(line)["id"])
+                except (ValueError, KeyError):
+                    continue
+        with path.open("a", encoding="utf-8") as handle:
+            for r in rows:
+                if r["id"] in seen:
+                    continue
+                handle.write(
+                    json.dumps(
+                        {
+                            "id": r["id"],
+                            "title": r["title"],
+                            "source": r["source_name"],
+                            "score": r["score"],
+                            "region_amazon": r["region_amazon"],
+                            "region_conf": r["region_conf"],
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+    except OSError:
+        pass  # the review log must never break the post
+
+
 def _apply_caps(
     conn: sqlite3.Connection,
     rows: list[sqlite3.Row],
@@ -139,8 +195,30 @@ def _apply_caps(
     limit: int,
     max_per_source: int,
     max_per_theme: int,
+    region_gate: bool = False,
+    regional_sources: set[str] | None = None,
+    now: datetime | None = None,
+    stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Greedy diversity caps over already-sorted article rows."""
+    """Greedy diversity caps over already-sorted article rows.
+
+    The optional regional gate runs first: excluded items never consume a
+    source or theme slot, and high-score exclusions go to the review log.
+    """
+    excluded = 0
+    if region_gate:
+        kept: list[sqlite3.Row] = []
+        rejected: list[sqlite3.Row] = []
+        allowed = regional_sources or set()
+        for row in rows:
+            target = kept if _region_ok(row, row["source_name"] in allowed) else rejected
+            target.append(row)
+        rows = kept
+        excluded = len(rejected)
+        _log_region_excluded(rejected, now or datetime.now(timezone.utc))
+    if stats is not None:
+        stats["region_excluded"] = excluded
+
     themes = _best_themes(conn, [row["id"] for row in rows])
     source_counts: dict[int, int] = {}
     theme_counts: dict[int, int] = {}
@@ -178,6 +256,9 @@ def select_daily(
     max_per_source: int = 2,
     max_per_theme: int = 3,
     now: datetime | None = None,
+    region_gate: bool | None = None,
+    regional_sources: set[str] | None = None,
+    stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Pick the daily digest from discussable articles, newest first.
 
@@ -190,6 +271,11 @@ def select_daily(
     ``start_iso``/``end_iso`` are accepted for backwards compatibility and
     ignored: the original window skipped items published shortly before 18:00
     but fetched afterwards.
+
+    With the region gate on (``region_gate=True`` or ``CN_REGION_GATE=1``),
+    regional-allowlist sources pass unless clearly national and every other
+    source needs ``region_amazon == 1`` at confidence >= 0.7 (NULL fails
+    closed).  Fewer than ``limit`` items, even none, is a valid result.
     """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -204,11 +290,15 @@ def select_daily(
         WHERE a.stage IN ('shortlisted', 'processed')
           AND a.score IS NOT NULL
           AND a.posted_at IS NULL
+          AND COALESCE(s.active, 1) != 0
           AND COALESCE(NULLIF(a.published_at, ''), a.first_seen_at) >= ?
         ORDER BY a.score DESC, a.id ASC
         """,
         (cutoff,),
     ).fetchall()
+
+    if region_gate is None:
+        region_gate = region_gate_enabled()
 
     return _apply_caps(
         conn,
@@ -216,6 +306,10 @@ def select_daily(
         limit=limit,
         max_per_source=max_per_source,
         max_per_theme=max_per_theme,
+        region_gate=region_gate,
+        regional_sources=regional_sources,
+        now=now,
+        stats=stats,
     )
 
 

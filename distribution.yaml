@@ -1,5 +1,5 @@
 name: community-news
-version: 1.0.1
+version: 1.1.0
 description: "Matinta — pt-BR community news bot: RSS/Google-News fetch, theme scoring, daily top-5 Telegram channel posts with audio summaries, weekly recap, accessibility pipeline, DM full-news delivery via one hardened MCP tool."
 hermes_requires: ">=0.12.0"
 author: "luandro"
@@ -25,6 +25,10 @@ env_requires:
     description: "true = accept DMs from anyone (persona is hardened; ONE MCP tool only)"
     required: false
     default: "false"
+  - name: CN_REGION_GATE
+    description: "1 = hard Amazon-regional selection gate, fail-closed (recommended)"
+    required: false
+    default: "1"
   - name: OLLAMA_URL
     description: "Local Ollama for embeddings"
     required: false
