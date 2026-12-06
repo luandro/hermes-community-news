@@ -1,0 +1,25 @@
+# sources.demo.yaml - DEMO ONLY, not a production config.
+#
+# These feeds point at local RSS fixtures so you can exercise the whole
+# pipeline (fetch -> process -> post_daily --dry-run) without live network
+# access. Run with:
+#
+#   CN_SOURCES_YAML=config/sources.demo.yaml python bin/fetch.py
+#
+# The normal template is config/sources.yaml.
+
+sources:
+  - name: "Demo Amazonia News"
+    url: "file://tests/fixtures/feeds/feed_a.xml"
+    type: rss
+    rank: 5
+
+  - name: "Demo Economy"
+    url: "file://tests/fixtures/feeds/feed_b.xml"
+    type: rss
+    rank: 4
+
+  - name: "Demo Tech"
+    url: "file://tests/fixtures/feeds/feed_c.xml"
+    type: rss
+    rank: 3

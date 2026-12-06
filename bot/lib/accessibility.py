@@ -1,0 +1,366 @@
+"""Accessibility stage: translate, simplify, caption and voice articles.
+
+This module is the single implementation used by the ``bin/accessibility.py``
+CLI and by ``bin/post_daily.py``, which calls :func:`process_article` for every
+selected item before posting so a channel post never links to an article that
+cannot be delivered in accessible form.
+
+Pipeline for one article:
+
+1. ``title_pt`` - translated unless the title already looks Portuguese.
+2. ``body_pt``  - translated when ``body_lang != 'pt'``.
+3. ``summary_pt`` - simplified Portuguese summary.
+4. ``image_captions`` - optional vision captions for up to three images.
+5. ``audio_full`` / ``audio_summary`` - TTS files under ``data/audio``.
+6. ``stage='processed'`` when both the summary and summary audio exist.
+
+:func:`process_article` is idempotent: an article already at
+``stage='processed'`` is returned untouched, and a run that only reaches a
+partial result keeps the previous stage.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import logging
+import os
+import pathlib
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+
+from . import extract, llm, state, tts, vision
+from .util import ROOT, iso_utc
+
+log = logging.getLogger("accessibility")
+
+DEFAULT_MAX_PER_RUN = 15
+MAX_ACCESS_ATTEMPTS = 3
+STAGE_FAILED = "access_failed"
+# Older shortlisted items are left to ``process.py`` (which expires them) so
+# the fixed daily budget is spent on stories that can still be posted.
+CANDIDATE_RECENCY_HOURS = 36
+AUDIO_DIR = ROOT / "data" / "audio"
+
+
+def _max_per_run() -> int:
+    raw = os.environ.get("CN_MAX_PER_RUN")
+    if not raw:
+        return DEFAULT_MAX_PER_RUN
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        log.warning("invalid CN_MAX_PER_RUN=%r; using %d", raw, DEFAULT_MAX_PER_RUN)
+        return DEFAULT_MAX_PER_RUN
+
+
+def candidates(conn, limit: int, now: datetime | None = None) -> list[Any]:
+    """Recent shortlisted articles that still need the accessibility pass."""
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    cutoff = iso_utc(now - timedelta(hours=CANDIDATE_RECENCY_HOURS))
+    return conn.execute(
+        """
+        SELECT *
+        FROM articles
+        WHERE stage = 'shortlisted'
+          AND COALESCE(NULLIF(published_at, ''), first_seen_at) >= ?
+        ORDER BY score DESC, id ASC
+        LIMIT ?
+        """,
+        (cutoff, limit),
+    ).fetchall()
+
+
+def _load_json_list(value: Any) -> list[str]:
+    if not value:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return []
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if str(item).strip()]
+
+
+def _looks_portuguese(text: str | None) -> bool:
+    return extract.detect_lang(text) == "pt"
+
+
+def _non_empty_file(path: pathlib.Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _synthesis_lock():
+    """Serialise TTS writes: chunked synthesis uses shared temp filenames."""
+    directory = state.state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / ".accessibility.lock"
+    with lock_path.open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _process_row(
+    conn,
+    row: Any,
+    *,
+    translate: Callable[..., str],
+    simplify: Callable[..., str],
+    caption: Callable[..., list[str] | None],
+    synthesize: Callable[..., str | None],
+    audio_dir: pathlib.Path,
+    now: datetime,
+) -> bool:
+    article_id = row["id"]
+    title = row["title"] or ""
+    body = row["body"] or ""
+    body_lang = row["body_lang"]
+
+    title_pt = row["title_pt"] or None
+    if not title_pt:
+        title_pt = title if _looks_portuguese(title) else translate(title)
+    title_status = "ok" if title_pt else "fail"
+
+    body_pt = row["body_pt"] or None
+    if body:
+        if body_pt:
+            pass
+        elif body_lang == "pt" or _looks_portuguese(body):
+            body_pt = body
+        else:
+            body_pt = translate(body)
+    summary_pt = row["summary_pt"] or None
+    if not summary_pt:
+        source_text = body_pt or body or row["summary"]
+        if source_text:
+            summary_pt = simplify(source_text)
+        else:
+            # Only a title is available: repeating it beats inventing content
+            # from an empty prompt.
+            summary_pt = title_pt or None
+
+    captions = None
+    images = _load_json_list(row["images"])
+    if images:
+        captions = caption(dict(row))
+
+    full_path = audio_dir / f"{article_id}_full.ogg"
+    summary_path = audio_dir / f"{article_id}_summary.ogg"
+    audio_full = None
+    audio_summary = None
+    with _synthesis_lock():
+        if body_pt or body:
+            if _non_empty_file(full_path):
+                audio_full = str(full_path)
+            else:
+                audio_full = synthesize(body_pt or body, full_path)
+        if summary_pt:
+            if _non_empty_file(summary_path):
+                audio_summary = str(summary_path)
+            else:
+                audio_summary = synthesize(
+                    tts.summarize_audio_text(summary_pt), summary_path
+                )
+
+    audio_count = sum(1 for path in (audio_full, audio_summary) if path)
+    stage = "processed" if summary_pt and audio_summary else row["stage"]
+    conn.execute(
+        """
+        UPDATE articles
+        SET title_pt = ?, body_pt = ?, summary_pt = ?, image_captions = ?,
+            audio_full = ?, audio_summary = ?, processed_at = ?, stage = ?
+        WHERE id = ?
+        """,
+        (
+            title_pt,
+            body_pt,
+            summary_pt,
+            json.dumps(captions, ensure_ascii=False) if captions else None,
+            audio_full,
+            audio_summary,
+            iso_utc(now),
+            stage,
+            article_id,
+        ),
+    )
+    conn.commit()
+    log.info(
+        "processed #%s title_pt=%s audio=%d/2",
+        article_id,
+        title_status,
+        audio_count,
+    )
+    return stage == "processed"
+
+
+def _mark_failed(conn, article_id: int) -> None:
+    conn.execute(
+        "UPDATE articles SET stage = ? WHERE id = ? AND stage != 'processed'",
+        (STAGE_FAILED, article_id),
+    )
+    conn.commit()
+    log.warning(
+        "article %s marked %s after %d attempts",
+        article_id,
+        STAGE_FAILED,
+        MAX_ACCESS_ATTEMPTS,
+    )
+
+
+def process_article(
+    conn,
+    article_id: int,
+    *,
+    translate: Callable[..., str] | None = None,
+    simplify: Callable[..., str] | None = None,
+    caption: Callable[..., list[str] | None] | None = None,
+    synthesize: Callable[..., str | None] | None = None,
+    now: datetime | None = None,
+    audio_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Run the accessibility pipeline for one article, idempotently.
+
+    Returns a result dict with ``article_id``, ``status`` and ``processed``:
+
+    * ``"missing"``   - no article with this id; nothing was done.
+    * ``"skipped"``   - the article is already at ``stage='processed'``.
+    * ``"processed"`` - summary and summary audio are available.
+    * ``"partial"``   - something was produced but the stage did not advance.
+    * ``"failed"``    - the article is now ``stage='access_failed'``.
+
+    Each pass is counted in ``access_attempts``; after
+    ``MAX_ACCESS_ATTEMPTS`` unsuccessful ones the article is given up on.
+
+    Raises ``RuntimeError`` when ``ZAI_API_KEY`` is unset and actual work would
+    be required.  Other pipeline errors propagate to the caller so a single
+    item cannot take down a whole batch.
+    """
+    row = conn.execute(
+        "SELECT * FROM articles WHERE id = ?", (int(article_id),)
+    ).fetchone()
+    if row is None:
+        return {
+            "article_id": int(article_id),
+            "status": "missing",
+            "processed": False,
+        }
+    if row["stage"] == "processed":
+        return {
+            "article_id": int(article_id),
+            "status": "skipped",
+            "processed": True,
+        }
+
+    failed = {
+        "article_id": int(article_id),
+        "status": "failed",
+        "processed": False,
+    }
+    if row["stage"] == STAGE_FAILED:
+        return failed
+
+    if not llm.get_key():
+        raise RuntimeError("ZAI_API_KEY is not set")
+
+    # Counted before the work, so a killed or hung run still uses an attempt.
+    conn.execute(
+        "UPDATE articles SET access_attempts = COALESCE(access_attempts, 0) + 1 "
+        "WHERE id = ?",
+        (row["id"],),
+    )
+    conn.commit()
+    attempts = (row["access_attempts"] or 0) + 1
+    if attempts > MAX_ACCESS_ATTEMPTS:
+        _mark_failed(conn, row["id"])
+        return failed
+
+    translate = translate or llm.translate
+    simplify = simplify or llm.simplify
+    caption = caption or vision.caption_images
+    synthesize = synthesize or tts.synthesize
+    now = now or datetime.now(timezone.utc)
+    directory = pathlib.Path(audio_dir) if audio_dir is not None else AUDIO_DIR
+
+    processed = False
+    try:
+        processed = _process_row(
+            conn,
+            row,
+            translate=translate,
+            simplify=simplify,
+            caption=caption,
+            synthesize=synthesize,
+            audio_dir=directory,
+            now=now,
+        )
+    finally:
+        if not processed and attempts >= MAX_ACCESS_ATTEMPTS:
+            _mark_failed(conn, row["id"])
+    if not processed and attempts >= MAX_ACCESS_ATTEMPTS:
+        return failed
+    return {
+        "article_id": int(article_id),
+        "status": "processed" if processed else "partial",
+        "processed": processed,
+    }
+
+
+def run(
+    conn,
+    *,
+    translate: Callable[..., str] | None = None,
+    simplify: Callable[..., str] | None = None,
+    caption: Callable[..., list[str] | None] | None = None,
+    synthesize: Callable[..., str | None] | None = None,
+    now: datetime | None = None,
+    limit: int | None = None,
+    audio_dir: str | os.PathLike[str] | None = None,
+) -> dict[str, int]:
+    """Process eligible shortlisted articles; returns run counters."""
+    if not llm.get_key():
+        log.info("accessibility skipped: ZAI_API_KEY is not set")
+        return {"processed": 0, "candidates": 0, "failed": 0}
+
+    now = now or datetime.now(timezone.utc)
+    directory = pathlib.Path(audio_dir) if audio_dir is not None else AUDIO_DIR
+
+    budget = _max_per_run()
+    if limit is not None:
+        budget = min(budget, max(0, int(limit)))
+
+    rows = candidates(conn, budget, now=now)
+    processed = failed = 0
+    for row in rows:
+        try:
+            result = process_article(
+                conn,
+                row["id"],
+                translate=translate,
+                simplify=simplify,
+                caption=caption,
+                synthesize=synthesize,
+                now=now,
+                audio_dir=directory,
+            )
+            if result["processed"] and result["status"] != "skipped":
+                processed += 1
+        except Exception as exc:
+            failed += 1
+            log.warning("accessibility failed for article %s: %s", row["id"], exc)
+            if isinstance(exc, llm.LLMUnavailable):
+                log.warning("LLM unavailable; skipping the rest of this run")
+                break
+
+    return {"processed": processed, "candidates": len(rows), "failed": failed}

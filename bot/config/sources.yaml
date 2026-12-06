@@ -1,0 +1,105 @@
+# sources.yaml — REAL source list supplied by the user (2026-12-05).
+#
+# Schema
+# ------
+# sources:
+#   - name:  str   unique display label (shown in Telegram posts)
+#     gnews_domain: str  type "gnews" only (Google News site search, no url)
+#     url:   str   RSS/Atom feed URL
+#     type:  str   optional, default "rss"
+#     rank:  int   1-5, where 5 is the MOST trusted source. The score formula
+#                  uses rank/5, so a higher rank produces a higher score.
+#
+# User relevance mapping: 4->4, 3->3, 2->2, 1->1.
+# type "gnews": sources with no usable public feed of their own
+# (Amazônia Vox is login-gated, Agência IBGE is Cloudflare-gated).
+
+sources:
+  # Relevância 4
+  - name: "Sumauma"
+    url: "https://sumauma.com/feed/"
+    type: rss
+    rank: 4
+
+  # Relevância 3
+  - name: "Amazônia Vox"
+    type: gnews
+    gnews_domain: amazoniavox.com
+    rank: 3
+
+  - name: "Deutsche Welle Brasil"
+    url: "https://rss.dw.com/rdf/rss-br-all"
+    type: rss
+    rank: 3
+
+  - name: "Tapajós de Fato"
+    url: "https://www.tapajosdefato.com.br/rss.xml"
+    type: rss
+    rank: 3
+
+  - name: "InfoAmazonia"
+    url: "https://infoamazonia.org/feed/"
+    type: rss
+    rank: 3
+
+  - name: "CNN Brasil"
+    url: "https://www.cnnbrasil.com.br/feed/"
+    type: rss
+    rank: 3
+
+  # Relevância 2
+  - name: "Mídia Indígena"
+    url: "https://midiaindigena.com.br/feed/"
+    type: rss
+    rank: 2
+
+  - name: "MST"
+    url: "https://mst.org.br/feed/"
+    type: rss
+    rank: 2
+
+  - name: "Mutante"
+    url: "https://mutante.org/feed/"
+    type: rss
+    rank: 2
+
+  # Relevância 1
+  - name: "G1"
+    url: "https://g1.globo.com/rss/g1/"
+    type: rss
+    rank: 1
+
+  - name: "Folha de S.Paulo"
+    url: "https://feeds.folha.uol.com.br/emcimadahora/rss091.xml"
+    type: rss
+    rank: 1
+
+  - name: "Mídia Ninja"
+    url: "https://midianinja.org/feed/"
+    type: rss
+    rank: 1
+
+  - name: "Brasil de Fato"
+    url: "https://www.brasildefato.com.br/rss"
+    type: rss
+    rank: 1
+
+  - name: "Jornal Varadouro"
+    url: "https://ovaradouro.com.br/rss/"
+    type: rss
+    rank: 1
+
+  - name: "Intercept Brasil"
+    url: "https://www.intercept.com.br/feed/"
+    type: rss
+    rank: 1
+
+  - name: "Mongabay Brasil"
+    url: "https://brasil.mongabay.com/feed/"
+    type: rss
+    rank: 1
+
+  - name: "Agência IBGE"
+    type: gnews
+    gnews_domain: agenciadenoticias.ibge.gov.br
+    rank: 1

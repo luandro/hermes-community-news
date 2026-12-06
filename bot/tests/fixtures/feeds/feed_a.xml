@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Demo Amazonia News</title>
+    <link>https://demo.local/amazonia</link>
+    <description>Local demo feed</description>
+    <language>pt-BR</language>
+    <item>
+      <title>Desmatamento na Amazonia cai 30% em novembro</title>
+      <link>https://demo.local/amazonia/desmatamento-novembro</link>
+      <description>Dados do INPE mostram reducao do desmatamento na floresta.</description>
+      <pubDate>Wed, 02 Dec 2026 10:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Cooperativas do Amazonas ampliam producao de acai</title>
+      <link>https://demo.local/amazonia/acai-cooperativas</link>
+      <description>Produtores familiares aumentam a renda com o acai.</description>
+      <pubDate>Wed, 02 Dec 2026 13:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Demo Economy</title>
+    <link>https://demo.local/economia</link>
+    <description>Local demo feed</description>
+    <language>pt-BR</language>
+    <item>
+      <title>Nova linha de credito para pequenos produtores do Norte</title>
+      <link>https://demo.local/economia/credito-produtores</link>
+      <description>Banco anuncia credito com juros reduzidos para a agricultura familiar.</description>
+      <pubDate>Wed, 02 Dec 2026 09:30:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Inflacao de alimentos desacelera em Manaus</title>
+      <link>https://demo.local/economia/inflacao-manaus</link>
+      <description>Precos do mercado local recuam pelo segundo mes.</description>
+      <pubDate>Wed, 02 Dec 2026 11:15:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

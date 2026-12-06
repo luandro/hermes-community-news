@@ -1,0 +1,214 @@
+"""Telegram Bot API helpers (messages plus audio/voice uploads)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import pathlib
+
+import httpx
+
+from .config import bot_token
+
+# Their INFO logs include the request URL, which contains the bot token.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
+
+TELEGRAM_LIMIT = 4096
+API_BASE = "https://api.telegram.org/bot{token}/{method}"
+# Backwards-compatible alias for the old module-level constant.
+API_URL = API_BASE.format(token="{token}", method="sendMessage")
+
+
+class TelegramError(RuntimeError):
+    """Raised when the Bot API rejects a request.
+
+    ``status_code`` is kept so callers can fall back on a specific HTTP error
+    (for example ``sendAudio`` -> ``sendVoice`` on a 400).
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _token_or_env(token: str | None) -> str:
+    """Resolve an explicit token, else the pinned community-news bot token."""
+    if token:
+        return token
+    try:
+        return bot_token()
+    except RuntimeError as exc:
+        raise TelegramError(str(exc)) from exc
+
+
+def _post(
+    method: str,
+    payload: dict,
+    *,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    files: dict | None = None,
+    timeout: float = 30.0,
+) -> dict:
+    """POST one Bot API method and return the decoded JSON body."""
+    bot_token = _token_or_env(token)
+    url = API_BASE.format(token=bot_token, method=method)
+    request_kwargs = {"timeout": timeout}
+    if files is not None:
+        request_kwargs["data"] = payload
+        request_kwargs["files"] = files
+    else:
+        request_kwargs["json"] = payload
+
+    try:
+        if client is not None:
+            response = client.post(url, **request_kwargs)
+        else:
+            response = httpx.post(url, **request_kwargs)
+    except TelegramError:
+        raise
+    except Exception as exc:
+        raise TelegramError(f"Telegram request failed: {exc}") from exc
+
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise TelegramError(
+            f"Telegram returned non-JSON body: {response.text[:200]}"
+        ) from exc
+
+    if response.status_code >= 400 or not body.get("ok"):
+        description = body.get("description", str(body)[:200])
+        raise TelegramError(
+            f"Telegram API error: {description}",
+            status_code=response.status_code,
+        )
+    return body
+
+
+def chunk_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
+    """Split ``text`` into parts that fit Telegram's message limit."""
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    remaining = text
+    while len(remaining) > limit:
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut <= 0:
+            cut = limit
+        parts.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def send_message(
+    chat_id: str | int,
+    text: str,
+    *,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 30.0,
+) -> str:
+    """Send ``text`` to ``chat_id``, chunking if needed.
+
+    Returns the id of the last message sent (as a string).
+    """
+    message_ids: list[str] = []
+    for part in chunk_text(text):
+        body = _post(
+            "sendMessage",
+            {"chat_id": chat_id, "text": part},
+            token=token,
+            client=client,
+            timeout=timeout,
+        )
+        message_ids.append(str(body["result"]["message_id"]))
+    return message_ids[-1] if message_ids else ""
+
+
+def _send_media(
+    method: str,
+    field: str,
+    chat_id: str | int,
+    path: str | os.PathLike[str],
+    *,
+    caption: str | None = None,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 120.0,
+) -> str:
+    file_path = pathlib.Path(path)
+    if not file_path.exists():
+        raise TelegramError(f"audio file not found: {file_path}")
+    payload: dict = {"chat_id": chat_id}
+    if caption:
+        payload["caption"] = caption
+    with file_path.open("rb") as handle:
+        body = _post(
+            method,
+            payload,
+            token=token,
+            client=client,
+            files={field: (file_path.name, handle, "audio/ogg")},
+            timeout=timeout,
+        )
+    return str((body.get("result") or {}).get("message_id", ""))
+
+
+def send_audio(
+    chat_id: str | int,
+    path: str | os.PathLike[str],
+    *,
+    caption: str | None = None,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 120.0,
+) -> str:
+    """Upload a full audio file with ``sendAudio``."""
+    return _send_media(
+        "sendAudio", "audio", chat_id, path, caption=caption,
+        token=token, client=client, timeout=timeout,
+    )
+
+
+def send_voice(
+    chat_id: str | int,
+    path: str | os.PathLike[str],
+    *,
+    caption: str | None = None,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 120.0,
+) -> str:
+    """Upload a voice note with ``sendVoice``."""
+    return _send_media(
+        "sendVoice", "voice", chat_id, path, caption=caption,
+        token=token, client=client, timeout=timeout,
+    )
+
+
+def get_updates(
+    *,
+    token: str | None = None,
+    offset: int | None = None,
+    timeout: int = 0,
+    client: httpx.Client | None = None,
+    allowed_updates: list[str] | None = None,
+) -> list[dict]:
+    """Fetch one batch of Bot API updates (no long poll by default)."""
+    payload: dict = {"timeout": timeout}
+    if offset is not None:
+        payload["offset"] = int(offset)
+    # Telegram persists allowed_updates server-side: only send it when asked.
+    if allowed_updates is not None:
+        payload["allowed_updates"] = allowed_updates
+    body = _post(
+        "getUpdates", payload, token=token, client=client, timeout=timeout + 5
+    )
+    return list(body.get("result") or [])

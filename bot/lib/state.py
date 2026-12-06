@@ -1,0 +1,124 @@
+"""Small JSON state files shared by the interaction scripts."""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import pathlib
+import tempfile
+from datetime import datetime, timezone
+
+from .util import ROOT
+
+DEFAULT_STATE_DIR = ROOT / "state"
+OFFSET_FILE = "reactions_offset"
+QUOTA_FILE = "dm_quota.json"
+DM_DAILY_LIMIT = 20
+DM_GLOBAL_DAILY_LIMIT = 300
+GLOBAL_QUOTA_KEY = "_global"
+
+
+def state_dir(path: str | os.PathLike[str] | None = None) -> pathlib.Path:
+    """Resolve the state directory, honouring ``CN_STATE_DIR``."""
+    if path is not None:
+        return pathlib.Path(path)
+    override = os.environ.get("CN_STATE_DIR")
+    if override:
+        return pathlib.Path(override).expanduser()
+    return DEFAULT_STATE_DIR
+
+
+@contextlib.contextmanager
+def _locked(path: pathlib.Path):
+    """Hold an exclusive lock on ``path``'s sidecar lock file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{path}.lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _atomic_write(path: pathlib.Path, text: str) -> None:
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.replace(temp, path)
+    finally:
+        pathlib.Path(temp).unlink(missing_ok=True)
+
+
+def read_offset(directory: str | os.PathLike[str] | None = None) -> int:
+    path = state_dir(directory) / OFFSET_FILE
+    try:
+        return int(path.read_text().strip() or 0)
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def write_offset(
+    value: int, directory: str | os.PathLike[str] | None = None
+) -> None:
+    path = state_dir(directory) / OFFSET_FILE
+    with _locked(path):
+        _atomic_write(path, f"{int(value)}\n")
+
+
+def next_offset(current: int, updates: list[dict]) -> int:
+    """Advance the offset past every update in ``updates``."""
+    highest = int(current)
+    for update in updates:
+        try:
+            highest = max(highest, int(update["update_id"]) + 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return highest
+
+
+def _quota_path(directory: str | os.PathLike[str] | None) -> pathlib.Path:
+    return state_dir(directory) / QUOTA_FILE
+
+
+def _load_quota(path: pathlib.Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def bump_quota(
+    chat_id: str | int,
+    day: str | None = None,
+    directory: str | os.PathLike[str] | None = None,
+    limit: int = DM_DAILY_LIMIT,
+    global_limit: int = DM_GLOBAL_DAILY_LIMIT,
+) -> bool:
+    """Consume one reply slot for ``chat_id`` on ``day`` (default: UTC today).
+
+    The global cap (all chats) is checked before the per-chat one.  Returns
+    ``False`` when either is already reached (and bumps neither counter).
+    """
+    day = day or datetime.now(timezone.utc).date().isoformat()
+    path = _quota_path(directory)
+    with _locked(path):
+        data = _load_quota(path)
+        total = data.get(GLOBAL_QUOTA_KEY)
+        if not isinstance(total, dict) or total.get("date") != day:
+            total = {"date": day, "count": 0}
+        if int(total.get("count") or 0) >= global_limit:
+            return False
+        key = str(chat_id)
+        entry = data.get(key)
+        if not isinstance(entry, dict) or entry.get("date") != day:
+            entry = {"date": day, "count": 0}
+        count = int(entry.get("count") or 0)
+        if count >= limit:
+            return False
+        entry["count"] = count + 1
+        data[key] = entry
+        total["count"] = int(total.get("count") or 0) + 1
+        data[GLOBAL_QUOTA_KEY] = total
+        _atomic_write(path, json.dumps(data))
+    return True

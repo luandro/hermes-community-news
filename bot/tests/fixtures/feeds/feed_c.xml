@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Demo Tech</title>
+    <link>https://demo.local/tecnologia</link>
+    <description>Local demo feed</description>
+    <language>pt-BR</language>
+    <item>
+      <title>Startup de Manaus lanca tecnologia para monitorar rios</title>
+      <link>https://demo.local/tecnologia/startup-rios</link>
+      <description>A startup usa sensores e inteligencia artificial para acompanhar os rios.</description>
+      <pubDate>Wed, 02 Dec 2026 08:45:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Nova rede 5G chega a Manaus</title>
+      <link>https://demo.local/tecnologia/5g-manaus</link>
+      <description>Operadoras iniciam a cobertura de 5G na capital.</description>
+      <pubDate>Wed, 02 Dec 2026 12:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Desmatamento na Amazonia cai 30% em novembro, diz INPE</title>
+      <link>https://demo.local/tecnologia/desmatamento-inpe</link>
+      <description>Repeticao de proposito para demonstrar o dedup por titulo.</description>
+      <pubDate>Wed, 02 Dec 2026 14:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

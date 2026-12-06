@@ -1,0 +1,9 @@
+data/raw/
+data/text/
+data/audio/
+db/*.sqlite*
+state/
+logs/
+.env
+__pycache__/
+.venv/

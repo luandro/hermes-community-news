@@ -1,0 +1,23 @@
+timezone: America/Sao_Paulo
+tts:
+  provider: edge
+  edge:
+    voice: pt-BR-FranciscaNeural
+model:
+  default: glm-5.3-flash
+  provider: zai
+  base_url: https://api.z.ai/api/coding/paas/v4
+  api_mode: chat_completions
+provider: zai
+onboarding:
+  seen:
+    profile_build_offered: true
+platform_toolsets:
+  telegram:
+    - safe
+mcp_servers:
+  matinta:
+    command: ${HERMES_HOME}/bot/.venv/bin/python
+    args:
+      - ${HERMES_HOME}/bot/bin/mcp_matinta.py
+    timeout: 120

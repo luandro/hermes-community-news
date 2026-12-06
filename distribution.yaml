@@ -1,0 +1,31 @@
+name: community-news
+version: 0.1.0
+description: "Matinta — pt-BR community news bot: RSS/Google-News fetch, theme scoring, daily top-5 Telegram channel posts with audio summaries, weekly recap, accessibility pipeline, DM full-news delivery via one hardened MCP tool."
+hermes_requires: ">=0.12.0"
+author: "luandro"
+license: "MIT"
+distribution_owned: [SOUL.md, config.yaml, skills, cron, scripts, bot, distribution.yaml, README.md]
+env_requires:
+  - name: TELEGRAM_BOT_TOKEN
+    description: "Gateway bot token from @BotFather (your own bot)"
+    required: true
+  - name: CN_CHANNEL_ID
+    description: "Your Telegram channel id (e.g. -1001234567890); the bot must be an admin there"
+    required: true
+  - name: ZAI_API_KEY
+    description: "z.ai key for the model (summaries/translations); embeddings fall back to local Ollama"
+    required: true
+  - name: CN_BOT_TOKEN
+    description: "Posting bot token, if different from TELEGRAM_BOT_TOKEN"
+    required: false
+  - name: TELEGRAM_ALLOWED_USERS
+    description: "Comma-separated Telegram user ids allowed to DM the bot"
+    required: false
+  - name: TELEGRAM_ALLOW_ALL_USERS
+    description: "true = accept DMs from anyone (persona is hardened; ONE MCP tool only)"
+    required: false
+    default: "false"
+  - name: OLLAMA_URL
+    description: "Local Ollama for embeddings"
+    required: false
+    default: "http://localhost:11434"

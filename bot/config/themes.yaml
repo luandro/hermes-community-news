@@ -1,0 +1,103 @@
+# themes.yaml — REAL theme list supplied by the user (2026-12-05).
+#
+# Schema
+# ------
+# themes:
+#   - name:     str    unique theme label
+#     weight:   float  multiplier applied in the article score
+#     keywords: list   strings matched (accent/case-insensitive) against
+#                      article title + summary. One hit = 0.5 match,
+#                      two or more hits = 1.0.
+#
+# User relevance mapping: 4 -> 1.5, 3 -> 1.35, 2 -> 1.2, 1 -> 1.0.
+#
+# feedback_mult is runtime state (default 1.0) and is preserved on re-seed.
+
+themes:
+  # Relevância 4
+  - name: "Gênero"
+    weight: 1.5
+    keywords: ["gênero", "genero", "mulher", "mulheres", "feminicídio",
+               "feminicidio", "violência doméstica", "violencia domestica",
+               "machismo", "feminista", "lgbt", "trans", "transexual",
+               "equidade", "violência contra"]
+
+  - name: "Protestos"
+    weight: 1.5
+    keywords: ["protesto", "protestos", "manifestação", "manifestacao",
+               "manifestantes", "mobilização", "mobilizacao", "passeata",
+               "ato público", "bloqueio", "greve", "ocupação", "ocupacao",
+               "marcha"]
+
+  # Relevância 3
+  - name: "Garimpo ilegal"
+    weight: 1.35
+    keywords: ["garimpo", "garimpeiro", "garimpeiros", "ouro ilegal",
+               "mercúrio", "mercurio", "mineradora ilegal", "ilegal mining",
+               "dgarq"]
+
+  - name: "Cultura tradicional"
+    weight: 1.35
+    keywords: ["cultura tradicional", "saberes tradicionais", "folclore",
+               "patrimônio cultural", "patrimonio cultural", "arte indígena",
+               "arte indigena", "festa tradicional", "cultura popular",
+               "quilombola", "ribeirinho", "ribeirinhos", "caboclo",
+               "povos tradicionais", "comunidades tradicionais"]
+
+  # Relevância 2
+  - name: "Protocolo territorial"
+    weight: 1.2
+    keywords: ["protocolo territorial", "consulta prévia", "consulta previa",
+               "demarcação", "demarcacao", "demarcar", "terra indígena",
+               "terras indígenas", "terra indigena", "território",
+               "territorio", "homologação", "homologacao"]
+
+  - name: "Editais para povos tradicionais"
+    weight: 1.2
+    keywords: ["edital", "editais", "chamada pública", "chamada publica",
+               "chamamento", "financiamento", "subsídio", "subsidio",
+               "inscrições abertas", "inscricoes abertas", "bolsa", "curso gratuito"]
+
+  - name: "Agricultura familiar"
+    weight: 1.2
+    keywords: ["agricultura familiar", "agroecologia", "agroecológico",
+               "assentamento", "roça", "rocas", "produtor rural", "feira do produtor",
+               "sementes crioulas", "PAA", "PNAE", "horta comunitária"]
+
+  - name: "Turismo de base comunitária"
+    weight: 1.2
+    keywords: ["turismo de base comunitária", "turismo comunitário",
+               "turismo comunitario", "ecoturismo", "turismo rural",
+               "turismo sustentável", "turismo sustentavel"]
+
+  # Relevância 1
+  - name: "Incêndios"
+    weight: 1.0
+    keywords: ["incêndio", "incendio", "incêndios", "incendios", "queimada",
+               "queimadas", "fumaça", "fumaca", "foco de calor", "fogo",
+               "queimado"]
+
+  - name: "Racismo"
+    weight: 1.0
+    keywords: ["racismo", "racista", "discriminação racial", "discriminacao racial",
+               "preconceito racial", "injuria racial", "injúria racial",
+               "desigualdade racial", "população negra", "populacao negra", "negros"]
+
+  - name: "Impacto de centros de dados"
+    weight: 1.0
+    keywords: ["data center", "datacenter", "centro de dados", "centros de dados",
+               "servidores de dados"]
+
+  - name: "Belezas naturais"
+    weight: 1.0
+    keywords: ["belezas naturais", "beleza natural", "paisagem", "paisagens",
+               "cachoeira", "cachoeiras", "biodiversidade", "fauna", "flora",
+               "rio cristalino", "praia", "natureza"]
+
+  - name: "Estratégias de proteção"
+    weight: 1.0
+    keywords: ["vigilância territorial", "vigilancia territorial",
+               "monitoramento territorial", "proteção territorial",
+               "protecao territorial", "guarda comunitária", "guarda comunitaria",
+               "segurança alimentar", "seguranca alimentar", "defesa do território",
+               "defesa do territorio", "agentes comunitários", "agentes comunitarios"]
