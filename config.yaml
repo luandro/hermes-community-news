@@ -17,9 +17,17 @@ platform_toolsets:
     - safe
 mcp_servers:
   matinta:
-    command: ${HERMES_HOME}/bot/.venv/bin/python
+    # ${userHome} is a Hermes MCP context var (expands to the OS home) and works
+    # under BOTH launch modes: direct `hermes -p <profile>` AND a multiplexed
+    # gateway. Do NOT use ${HERMES_HOME} here — it is a global env var that
+    # always resolves to the shared hermes home (~/.hermes), never this
+    # profile's root, so the server fails with "missing executable" and parks.
+    # Requires the documented install name (`hermes profile install … --name matinta`).
+    command: ${userHome}/.hermes/profiles/matinta/bot/.venv/bin/python
     args:
-      - ${HERMES_HOME}/bot/bin/mcp_matinta.py
+      - ${userHome}/.hermes/profiles/matinta/bot/bin/mcp_matinta.py
     env:
-      HERMES_HOME: ${HERMES_HOME}
+      # runtime_root() uses $HERMES_HOME as the data root; without it data
+      # lands under bot/ which `hermes profile update` replaces wholesale.
+      HERMES_HOME: ${userHome}/.hermes/profiles/matinta
     timeout: 120
