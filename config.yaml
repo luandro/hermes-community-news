@@ -15,6 +15,13 @@ onboarding:
 platform_toolsets:
   telegram:
     - safe
+display:
+  # Deliver ONLY the final scripted reply to users: collapse mid-turn narration
+  # ("enviando...", tool-result echo) instead of sending it as interim messages.
+  # Dev mode: set this to true (hermes -p matinta config set
+  # display.interim_assistant_messages true) to watch the agent narrate steps;
+  # per-send audit stays in state/dm_audit.log (scripts/cn-dm-audit.sh) either way.
+  interim_assistant_messages: false
 mcp_servers:
   matinta:
     # ${userHome} is a Hermes MCP context var (expands to the OS home) and works

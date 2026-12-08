@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.2 (2026-12-07)
+
+Fix: users saw the agent's mid-turn narration ("O caminho normal voltou.
+Enviando:", tool-result echo) as chat messages.
+
+- `config.yaml` now ships `display.interim_assistant_messages: false` — users
+  get exactly one final scripted reply per request. Dev mode: flip the key to
+  `true` (see README "Dev mode"); per-send auditing is unchanged
+  (`scripts/cn-dm-audit.sh` shows the latest `state/dm_audit.log` entries).
+- New read-only operator script `scripts/cn-dm-audit.sh [N]`.
+- Confirmed end-to-end on the live install: DM forward → `status=delivered`
+  with full text + audio.
+- Compatibility: `display.interim_assistant_messages` needs a Hermes version
+  that ships it; older versions silently ignore the unknown key (narration
+  stays on — harmless).
+
+No `bot/` code changes.
+
 ## v1.1.1 (2026-12-07)
 
 Fix: DM full-audio delivery (the `matinta` MCP server) never started.
