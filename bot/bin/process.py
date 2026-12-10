@@ -129,6 +129,9 @@ def _embed_missing(
             "UPDATE articles SET embedding = ? WHERE id = ?",
             (embeddings.to_blob(vector), article["id"]),
         )
+    # Release the write lock before the CPU-bound dedup comparisons below;
+    # an open transaction would make fetch.py fail with "database is locked".
+    conn.commit()
     log.info("embedded %d article(s)", len(pending))
     return True
 
@@ -286,6 +289,10 @@ def _dedup(conn, candidates: list[dict[str, Any]], now: datetime) -> tuple[int, 
                 }
             )
             kept += 1
+
+        # Release the write lock before the next candidate's comparisons so
+        # fetch.py can INSERT between iterations.
+        conn.commit()
     return kept, duplicated
 
 
@@ -457,7 +464,12 @@ def run(conn, now: datetime | None = None) -> dict[str, int]:
     conn.commit()
 
     kept, duplicated = _dedup(conn, candidates, now)
+
+    # Flush dedup writes before scoring/expiration run.
+    conn.commit()
     scored = _score(conn, themes, now)
+
+    conn.commit()
     expired = _expire(conn, now)
     shortlisted = _shortlist(conn)
 

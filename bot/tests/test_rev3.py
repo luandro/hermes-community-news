@@ -252,7 +252,7 @@ def test_replay_now_makes_old_items_selectable(
 
     path = _path(conn)
     monkeypatch.setattr(fetch.db, "connect", lambda: REAL_CONNECT(path))
-    monkeypatch.setattr(fetch.config, "seed_from_yaml", lambda c: None)
+    monkeypatch.setattr(fetch.config, "seed_from_yaml", lambda c, **kwargs: None)
     monkeypatch.setattr(fetch.config, "load_sources", lambda: [{"url": "https://example.test/feed.xml"}])
     monkeypatch.setattr(fetch, "_request", lambda *a, **k: Response())
     stamp = "2026-06-01T12:00:00+00:00"

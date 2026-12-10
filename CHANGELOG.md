@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.3 (2026-12-09)
+
+Fix: `cn-fetch` failed with `sqlite3.OperationalError: database is locked`
+when it raced the long-running `cn-process` job (2026-12-09 08:01 run). The
+dedup stage held the SQLite WAL write transaction open across minutes of
+CPU-bound cosine/title comparisons, starving fetch's 30s busy_timeout.
+
+- `bot/bin/process.py`: commit after the embedding UPDATE loop, at the end of
+  every dedup candidate iteration, and before scoring/expiration — the write
+  lock is now released between all slow stages, not only before LLM calls.
+- `bot/tests/test_process_lock.py`: regression test using a file-backed DB and
+  a second-connection lock probe (fails on the unfixed code).
+- `bot/tests/test_rev3.py`: stub updated for `seed_from_yaml(prune=True)`.
+- Verified: 450 tests green; lock-probe test fails without the fix.
+
 ## v1.1.2 (2026-12-07)
 
 Fix: users saw the agent's mid-turn narration ("O caminho normal voltou.
