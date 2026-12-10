@@ -37,6 +37,19 @@ Cron jobs install **paused**. Fill in `.env`, set up the bot venv, then resume t
 4. Edit `bot/config/sources.yaml` (RSS or `gnews` Google-News-search sources; there is a `type: gnews` fallback for outlets without their own feed) and `bot/config/themes.yaml` (themes + weights) for your community.
 5. Resume the jobs you want (`hermes -p matinta cron list`, then `hermes -p matinta cron resume <id>`). `cn-dm` and `cn-reactions` are intentionally disabled: the gateway handles DMs; enabling them would double-poll Telegram.
 
+## Dev mode
+
+Users only ever see the final scripted reply — mid-turn narration is collapsed
+(`display.interim_assistant_messages: false` in `config.yaml`). To watch the
+agent narrate steps live, flip it to `true`:
+
+```bash
+hermes -p matinta config set display.interim_assistant_messages true
+```
+
+Every DM send is audit-logged either way; `scripts/cn-dm-audit.sh [N]` shows
+the latest deliveries (title + status).
+
 ## Schedule (default, America/Sao_Paulo)
 
 - fetch every 4h · download 07:10/17:10 · process 07:30/17:30 · accessibility 17:30 · daily post 18:00 · weekly recap Fri 18:05 · weights 03:00 · purge 03:30
@@ -58,6 +71,16 @@ answered "tool unavailable". `hermes profile update` preserves your
    `config.yaml`; keeps your model/provider edits), or
 2. Re-run `hermes profile update matinta --force-config` to take the shipped
    defaults (overwrites your `config.yaml` edits).
+
+### Upgrading from v1.1.0/v1.1.1 to v1.1.2 (message noise)
+
+v1.1.2 stops the agent's mid-turn narration ("O caminho normal voltou.
+Enviando:") from reaching users. Updates preserve your `config.yaml`, so apply
+it manually:
+
+```bash
+hermes -p matinta config set display.interim_assistant_messages false
+```
 
 ## Updating
 

@@ -7,3 +7,4 @@ logs/
 .env
 __pycache__/
 .venv/
+data/*.db
