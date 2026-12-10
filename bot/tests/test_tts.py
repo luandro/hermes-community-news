@@ -103,3 +103,104 @@ def test_summarize_audio_text_truncates_on_a_sentence_boundary():
 
     assert len(result) <= 300
     assert result.endswith(".")
+
+
+def test_failed_chunk_part_file_is_cleaned_up(monkeypatch, tmp_path):
+    """A chunk that fails mid-write must not leak its part file.
+
+    Source of the zero-byte ``.mp3`` part files seen 2026-12-09: the part was
+    only appended to ``parts`` after a successful ``_speak``.
+    """
+    class MidWriteFailure:
+        def __init__(self, text, voice, **kwargs):
+            pass
+
+        async def save(self, path):
+            pathlib.Path(path).write_bytes(b"ID3-par")  # partial write
+            raise RuntimeError("connection reset mid-stream")
+
+    monkeypatch.setattr(tts, "edge_tts", SimpleNamespace(Communicate=MidWriteFailure))
+    monkeypatch.setattr(tts.shutil, "which", lambda name: None)
+
+    assert tts.synthesize("Olá mundo.", tmp_path / "x.mp3") is None
+
+    leftovers = [p.name for p in tmp_path.iterdir() if "_part" in p.name]
+    assert leftovers == []
+
+
+def test_ffmpeg_writes_tmp_sibling_then_replaces(monkeypatch, tmp_path, fake_ffmpeg):
+    """ffmpeg must never write the final name.
+
+    A process killed mid-encode would leave a half-written ``.ogg`` that the
+    ``_non_empty_file`` resume check treats as finished audio.
+    """
+    FakeCommunicate.calls = []
+    monkeypatch.setattr(tts, "edge_tts", SimpleNamespace(Communicate=FakeCommunicate))
+    out = tmp_path / "7_full.ogg"
+
+    result = tts.synthesize("Olá mundo.", out)
+
+    assert result == str(out)
+    output_arg = pathlib.Path(fake_ffmpeg[0][-1])
+    assert output_arg != out
+    assert output_arg.parent == out.parent
+    assert output_arg.suffix == out.suffix
+    assert ".tmp" in output_arg.stem
+    assert out.exists()
+    assert not output_arg.exists()
+    assert [p.name for p in tmp_path.iterdir() if ".tmp" in p.name] == []
+
+
+def test_concat_failure_leaves_no_final_mp3(monkeypatch, tmp_path):
+    """A failure mid-concat must not leave a half-written final file."""
+    class Ok:
+        def __init__(self, text, voice, **kwargs):
+            pass
+
+        async def save(self, path):
+            pathlib.Path(path).write_bytes(b"ID3-fake-mp3")
+
+    monkeypatch.setattr(tts, "edge_tts", SimpleNamespace(Communicate=Ok))
+    monkeypatch.setattr(tts.shutil, "which", lambda name: None)
+    real_read_bytes = pathlib.Path.read_bytes
+
+    def read_bytes_except_second_part(self):
+        if "_part1" in self.name:
+            raise OSError("disk error mid-concat")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", read_bytes_except_second_part)
+    out = tmp_path / "x.mp3"
+    text = "Uma frase curta sobre a comunidade. " * 300  # more than one chunk
+
+    assert tts.synthesize(text, out) is None
+
+    assert not out.exists()
+    leftovers = [
+        p.name for p in tmp_path.iterdir() if "_part" in p.name or ".tmp" in p.name
+    ]
+    assert leftovers == []
+
+
+def test_speak_retries_one_failed_chunk(monkeypatch, tmp_path):
+    """One transient chunk failure is retried instead of losing the article."""
+    attempts = []
+
+    class FlakyOnce:
+        def __init__(self, text, voice, **kwargs):
+            pass
+
+        async def save(self, path):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise RuntimeError("transient blip")
+            pathlib.Path(path).write_bytes(b"ID3-fake-mp3")
+
+    monkeypatch.setattr(tts, "edge_tts", SimpleNamespace(Communicate=FlakyOnce))
+    monkeypatch.setattr(tts.shutil, "which", lambda name: None)
+    monkeypatch.setattr(tts, "CHUNK_RETRY_BACKOFF", 0, raising=False)
+
+    result = tts.synthesize("Olá mundo.", tmp_path / "x.mp3")
+
+    assert result is not None
+    assert len(attempts) == 2

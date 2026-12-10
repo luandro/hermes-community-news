@@ -12,7 +12,9 @@ Pipeline for one article:
 3. ``summary_pt`` - simplified Portuguese summary.
 4. ``image_captions`` - optional vision captions for up to three images.
 5. ``audio_full`` / ``audio_summary`` - TTS files under ``data/audio``.
-6. ``stage='processed'`` when both the summary and summary audio exist.
+6. ``stage='processed'`` when the summary, summary audio and — when a body
+   exists — full audio are all available.  A missing piece keeps the previous
+   stage so the next run retries it.
 
 :func:`process_article` is idempotent: an article already at
 ``stage='processed'`` is returned untouched, and a run that only reaches a
@@ -175,7 +177,21 @@ def _process_row(
                 )
 
     audio_count = sum(1 for path in (audio_full, audio_summary) if path)
-    stage = "processed" if summary_pt and audio_summary else row["stage"]
+    # ``candidates`` only picks stage='shortlisted', so a missing full audio
+    # must keep the stage back: advancing would silently drop it forever.
+    stage = (
+        "processed"
+        if summary_pt
+        and audio_summary
+        and (audio_full or not (body_pt or body))
+        else row["stage"]
+    )
+    if audio_count == 1 and stage != "processed":
+        log.warning(
+            "article %s: incomplete audio (audio=1/2); stage stays '%s' for retry",
+            article_id,
+            stage,
+        )
     conn.execute(
         """
         UPDATE articles

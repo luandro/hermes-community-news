@@ -488,6 +488,65 @@ def test_process_article_regenerates_empty_audio_file(
     assert str(audio_dir / f"{article}_summary.ogg") == calls["synthesize"][0][1]
 
 
+def test_full_audio_failure_keeps_stage_shortlisted_for_retry(
+    conn, add_source, add_article, tmp_path, monkeypatch, caplog
+):
+    """A failed full synthesis must not advance the stage (silent degradation).
+
+    ``candidates`` only picks ``stage='shortlisted'`` rows, so moving to
+    ``processed`` without ``audio_full`` means the full audio is never retried.
+    """
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body="Texto em português.",
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+
+    def flaky_synthesize(text, out_path):
+        if str(out_path).endswith("_full.ogg"):
+            return None  # full audio fails, summary audio succeeds
+        return str(out_path)
+
+    with caplog.at_level("WARNING"):
+        result = core.process_article(
+            conn,
+            article,
+            translate=lambda text, target="pt-BR": text,
+            simplify=lambda text: "Resumo simples.",
+            caption=lambda row: None,
+            synthesize=flaky_synthesize,
+            audio_dir=tmp_path / "audio",
+        )
+
+    row = conn.execute(
+        "SELECT stage, audio_full, audio_summary FROM articles WHERE id = ?",
+        (article,),
+    ).fetchone()
+    assert result["status"] == "partial"
+    assert result["processed"] is False
+    assert row["audio_summary"]
+    assert row["audio_full"] is None
+    assert row["stage"] == "shortlisted"
+    assert "audio=1/2" in caplog.text
+
+    # Built-in retry: a later run with working synthesis finishes the job.
+    result = core.process_article(
+        conn,
+        article,
+        translate=lambda text, target="pt-BR": text,
+        simplify=lambda text: "Resumo simples.",
+        caption=lambda row: None,
+        synthesize=lambda text, out_path: str(out_path),
+        audio_dir=tmp_path / "audio",
+    )
+    assert result["status"] == "processed"
+
+
 def test_process_article_holds_accessibility_lock(
     conn, add_source, add_article, tmp_path, monkeypatch
 ):

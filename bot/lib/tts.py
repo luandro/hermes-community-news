@@ -14,6 +14,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import time
 from typing import Any
 
 from .util import runtime_root
@@ -30,6 +31,7 @@ CHUNK_CHARS = 3000
 CONNECT_TIMEOUT = 10
 RECEIVE_TIMEOUT = 120
 DEADLINE_SECONDS = 180.0  # per chunk
+CHUNK_RETRY_BACKOFF = 0.5  # seconds before the single retry of a chunk
 FFMPEG_TIMEOUT = 300
 AUDIO_DIR = runtime_root() / "data" / "audio"
 
@@ -127,18 +129,33 @@ def summarize_audio_text(text: str, limit: int = CHUNK_CHARS) -> str:
     return window.strip()
 
 
+def _tmp_sibling(path: pathlib.Path) -> pathlib.Path:
+    """A sibling temp name that keeps ``path``'s extension (ffmpeg needs it)."""
+    return path.with_name(f"{path.stem}.tmp{path.suffix}")
+
+
 def _speak(text: str, voice: str, path: pathlib.Path) -> None:
     if edge_tts is None:
         raise RuntimeError("edge-tts is not installed")
-    communicate = edge_tts.Communicate(
-        text,
-        voice,
-        connect_timeout=CONNECT_TIMEOUT,
-        receive_timeout=RECEIVE_TIMEOUT,
-    )
-    result = communicate.save(str(path))
-    if inspect.isawaitable(result):
-        asyncio.run(asyncio.wait_for(result, DEADLINE_SECONDS))
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        if attempt:
+            log.warning("chunk synthesis failed (%s); retrying once", last_exc)
+            time.sleep(CHUNK_RETRY_BACKOFF)
+        try:
+            communicate = edge_tts.Communicate(
+                text,
+                voice,
+                connect_timeout=CONNECT_TIMEOUT,
+                receive_timeout=RECEIVE_TIMEOUT,
+            )
+            result = communicate.save(str(path))
+            if inspect.isawaitable(result):
+                asyncio.run(asyncio.wait_for(result, DEADLINE_SECONDS))
+            return
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc  # noqa: B904 - re-raising the original chunk failure
 
 
 def synthesize(
@@ -160,16 +177,20 @@ def synthesize(
     try:
         for index, chunk in enumerate(chunks):
             part = out.with_name(f".{out.stem}_part{index}.mp3")
-            _speak(chunk, voice, part)
+            # Track the part before synthesis: a chunk that dies mid-write
+            # must still be cleaned up (zero-byte part files, 2026-12-09).
             parts.append(part)
+            _speak(chunk, voice, part)
 
         mp3_path = out if out.suffix.lower() == ".mp3" else out.with_suffix(".mp3")
         if len(parts) == 1:
             os.replace(parts[0], mp3_path)
         else:
-            with open(mp3_path, "wb") as combined:
+            mp3_tmp = _tmp_sibling(mp3_path)
+            with open(mp3_tmp, "wb") as combined:
                 for part in parts:
                     combined.write(part.read_bytes())
+            os.replace(mp3_tmp, mp3_path)
             for part in parts:
                 part.unlink(missing_ok=True)
 
@@ -187,6 +208,10 @@ def synthesize(
             if out.suffix.lower() in (".ogg", ".opus")
             else out.with_suffix(".ogg")
         )
+        # ffmpeg and the concat write to a tmp sibling: a process killed
+        # mid-encode would otherwise leave a half-written file at the final
+        # name that the resume check treats as finished audio.
+        final_tmp = _tmp_sibling(final)
         try:
             subprocess.run(
                 [
@@ -200,14 +225,16 @@ def synthesize(
                     "32k",
                     "-application",
                     "voip",
-                    str(final),
+                    str(final_tmp),
                 ],
                 check=True,
                 capture_output=True,
                 timeout=FFMPEG_TIMEOUT,  # run() kills ffmpeg on expiry
             )
+            os.replace(final_tmp, final)
         except Exception as exc:
             # A partial file would be reused as finished audio by the next run.
+            final_tmp.unlink(missing_ok=True)
             if final != mp3_path:
                 final.unlink(missing_ok=True)
             _log_once(
@@ -223,6 +250,8 @@ def synthesize(
     except Exception as exc:
         for part in parts:
             part.unlink(missing_ok=True)
+        for path in (out, out.with_suffix(".mp3"), out.with_suffix(".ogg")):
+            _tmp_sibling(path).unlink(missing_ok=True)
         _log_once(
             f"tts_error:{type(exc).__name__}", "text-to-speech failed: %s", exc
         )
