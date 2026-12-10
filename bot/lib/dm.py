@@ -6,6 +6,7 @@ Pure outbound: one text message plus the best available audio, no
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
 from typing import Any
@@ -14,6 +15,8 @@ from . import embed as embeddings
 from . import telegram
 from .textutil import normalize_title, similarity
 from .util import days_ago
+
+log = logging.getLogger("dm")
 
 NOT_READY = (
     "Essa notícia ainda está sendo preparada em versão acessível; "
@@ -24,6 +27,7 @@ NOT_FOUND = (
     "no privado do bot."
 )
 AUDIO_NOTE = "🔊 áudio completo segue a seguir"
+AUDIO_NOTE_SUMMARY = "🔊 resumo em áudio segue a seguir"
 
 TITLE_WINDOW_DAYS = 7
 TITLE_EMBED_THRESHOLD = 0.82
@@ -205,6 +209,31 @@ def load_article(conn, article_id: int) -> Any:
     ).fetchone()
 
 
+def _available_audio(row: Any) -> tuple[str | None, str | None]:
+    """The (full, summary) audio paths from ``row`` that exist on disk."""
+    full = row["audio_full"]
+    summary = row["audio_summary"]
+    return (
+        full if full and pathlib.Path(full).exists() else None,
+        summary if summary and pathlib.Path(summary).exists() else None,
+    )
+
+
+def _audio_note(row: Any) -> str | None:
+    """The closing audio promise matching what will actually be sent."""
+    full, summary = _available_audio(row)
+    if full:
+        return AUDIO_NOTE
+    if summary:
+        log.warning(
+            "article %s: full audio unavailable; delivering summary audio only",
+            row["id"],
+        )
+        return AUDIO_NOTE_SUMMARY
+    log.warning("article %s: no audio available; sending text only", row["id"])
+    return None
+
+
 def format_reply(row: Any) -> str:
     """Render the accessible text message for a processed article."""
     title = row["title_pt"] or row["title"] or "(sem título)"
@@ -220,7 +249,9 @@ def format_reply(row: Any) -> str:
     if body:
         parts.append(str(body))
 
-    parts.append(AUDIO_NOTE)
+    note = _audio_note(row)
+    if note:
+        parts.append(note)
     return "\n\n".join(parts)
 
 
@@ -232,10 +263,9 @@ def _send_audio(
     Returns the Bot API message ids that were sent (possibly empty).
     """
     ids: list[str] = []
-    full = row["audio_full"]
-    summary = row["audio_summary"]
+    full, summary = _available_audio(row)
 
-    if full and pathlib.Path(full).exists():
+    if full:
         if pathlib.Path(full).suffix.lower() == ".ogg":
             # Telegram's sendAudio rejects OGG (400), so go straight to
             # sendVoice instead of uploading the same file twice.
@@ -250,7 +280,7 @@ def _send_audio(
             ids.append(telegram.send_voice(chat_id, full, token=token, client=client))
             return ids
 
-    if summary and pathlib.Path(summary).exists():
+    if summary:
         ids.append(telegram.send_voice(chat_id, summary, token=token, client=client))
     return ids
 

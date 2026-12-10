@@ -205,6 +205,50 @@ def test_missing_full_file_falls_back_to_summary_voice(
     assert "summary.ogg" in client.calls[1]["files"]["voice"][0]
 
 
+def test_summary_fallback_note_promises_summary_audio(
+    conn, tmp_path, add_source, add_theme, add_article, add_article_theme,
+    fake_telegram_client, caplog,
+):
+    """Only summary audio exists: the note must promise the summary, not the
+    full audio that will not be sent, and the fallback must be logged."""
+    article = _processed_article(
+        conn, add_source, add_theme, add_article, add_article_theme, tmp_path,
+        with_full=False,
+    )
+    client = fake_telegram_client(
+        [
+            {"ok": True, "result": {"message_id": 101}},
+            {"ok": True, "result": {"message_id": 102}},
+        ]
+    )
+
+    with caplog.at_level("WARNING"):
+        dm.send_full_news(conn, article, "555", token="T", client=client)
+
+    text = client.calls[0]["json"]["text"]
+    assert "resumo em áudio" in text
+    assert "áudio completo" not in text
+    assert "full audio unavailable" in caplog.text
+
+
+def test_no_audio_drops_the_audio_note(
+    conn, tmp_path, add_source, add_theme, add_article, add_article_theme,
+    fake_telegram_client,
+):
+    """No audio at all: the closing audio promise must be dropped."""
+    article = _processed_article(
+        conn, add_source, add_theme, add_article, add_article_theme, tmp_path,
+        with_full=False, with_summary=False,
+    )
+    client = fake_telegram_client([{"ok": True, "result": {"message_id": 111}}])
+
+    dm.send_full_news(conn, article, "555", token="T", client=client)
+
+    text = client.calls[0]["json"]["text"]
+    assert "🔊" not in text
+    assert "segue a seguir" not in text
+
+
 def test_resolve_article_by_id_and_forward_message(
     conn, add_source, add_article,
 ):

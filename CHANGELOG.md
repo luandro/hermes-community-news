@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.4 (2026-12-10)
+
+Fix: silent full-audio degradation class (dev `79ecea7`, Opus-reviewed).
+
+- `bot/lib/accessibility.py`: stage stays `shortlisted` until `audio_full`
+  exists (built-in retry); warns when only audio summary exists.
+- `bot/lib/dm.py`: the audio note now promises only what will actually be sent
+  (full / resumo em áudio / none) plus fallback warnings.
+- `bot/lib/tts.py`: part files tracked before `_speak` (no leaked zero-byte
+  parts); ffmpeg/concat write to a `.tmp` sibling + `os.replace`; one retry
+  per chunk with backoff.
+- Verified: 457 tests green at dev HEAD; secret audit clean (one dummy
+  `ZAI_API_KEY=test-key` fixture in a test file).
+
 ## v1.1.3 (2026-12-09)
 
 Fix: `cn-fetch` failed with `sqlite3.OperationalError: database is locked`
