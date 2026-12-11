@@ -267,7 +267,7 @@ def test_batch_continues_after_a_non_outage_llm_error(
 def test_post_daily_stops_llm_work_after_an_outage(conn, monkeypatch, name):
     seen = []
 
-    def failing(conn, article_id):
+    def failing(conn, article_id, lock_wait=None):
         seen.append(article_id)
         raise getattr(llm, name)("down")
 

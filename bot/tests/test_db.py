@@ -206,3 +206,37 @@ def test_migration_adds_embedding_to_legacy_db(tmp_path):
     finally:
         conn.close()
 
+
+def test_migration_adds_audio_attempts_default_zero(tmp_path):
+    path = tmp_path / "legacy-audio.sqlite"
+    legacy = sqlite3.connect(path)
+    legacy.execute(
+        """
+        CREATE TABLE articles (
+            id INTEGER PRIMARY KEY,
+            url_hash TEXT UNIQUE,
+            stage TEXT DEFAULT 'fetched',
+            first_seen_at TEXT
+        )
+        """
+    )
+    legacy.commit()
+    legacy.close()
+
+    conn = db.connect(path)
+    try:
+        db.ensure_schema(conn)
+        db.ensure_schema(conn)
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(articles)")]
+        assert columns.count("audio_attempts") == 1
+        conn.execute(
+            "INSERT INTO articles (url_hash, stage, first_seen_at) "
+            "VALUES ('hash-audio', 'fetched', '2026-01-01T00:00:00+00:00')"
+        )
+        value = conn.execute(
+            "SELECT audio_attempts FROM articles WHERE url_hash = 'hash-audio'"
+        ).fetchone()[0]
+        assert value == 0
+    finally:
+        conn.close()
+

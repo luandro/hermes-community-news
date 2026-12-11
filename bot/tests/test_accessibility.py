@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import time
 
 from bin import accessibility
 from lib import accessibility as core
@@ -84,6 +86,7 @@ def test_process_article_skips_already_processed(conn, add_source, add_article, 
         "article_id": article,
         "status": "skipped",
         "processed": True,
+        "lock_skipped": False,
     }
     assert calls["translate"] == []
     assert calls["simplify"] == []
@@ -109,6 +112,7 @@ def test_process_article_returns_result_dict(conn, add_source, add_article, tmp_
         "article_id": article,
         "status": "processed",
         "processed": True,
+        "lock_skipped": False,
     }
     row = conn.execute(
         "SELECT stage, summary_pt, audio_summary FROM articles WHERE id = ?",
@@ -126,6 +130,7 @@ def test_process_article_missing_article_is_reported(conn, tmp_path):
         "article_id": 999999,
         "status": "missing",
         "processed": False,
+        "lock_skipped": False,
     }
 
 
@@ -574,4 +579,227 @@ def test_process_article_holds_accessibility_lock(
 
     assert locks
     assert locks[0][0].endswith(".accessibility.lock")
-    assert locks[0][1] == core.fcntl.LOCK_EX
+    # Bounded acquisition (ISSUE-1): exclusive + non-blocking, retried in a
+    # loop, so the very first flock call carries both flags.
+    assert locks[0][1] == core.fcntl.LOCK_EX | core.fcntl.LOCK_NB
+
+
+def test_candidates_skip_articles_at_max_audio_attempts(
+    conn, add_source, add_article
+):
+    """audio_attempts >= 3 removes an article from the candidate list."""
+    source = add_source(name="Fonte")
+    exhausted = add_article(
+        source,
+        "Notícia esgotada",
+        stage="shortlisted",
+        score=0.9,
+        body=PT_BODY,
+        body_lang="pt",
+    )
+    fresh = add_article(
+        source,
+        "Notícia nova",
+        stage="shortlisted",
+        score=0.8,
+        body=PT_BODY,
+        body_lang="pt",
+    )
+    conn.execute(
+        "UPDATE articles SET audio_attempts = 3 WHERE id = ?", (exhausted,)
+    )
+    conn.commit()
+
+    rows = core.candidates(conn, limit=10)
+
+    assert [row["id"] for row in rows] == [fresh]
+
+
+def test_audio_attempts_increment_on_failure_and_reset_on_success(
+    conn, add_source, add_article, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+
+    def failing_synthesize(text, out_path):
+        return None
+
+    def working_synthesize(text, out_path):
+        return str(out_path)
+
+    def run_pass(synthesize):
+        return core.process_article(
+            conn,
+            article,
+            translate=lambda text, target="pt-BR": text,
+            simplify=lambda text: "Resumo simples.",
+            caption=lambda row: None,
+            synthesize=synthesize,
+            audio_dir=tmp_path / "audio",
+        )
+
+    for expected_attempts in (1, 2):
+        result = run_pass(failing_synthesize)
+        row = conn.execute(
+            "SELECT audio_attempts, stage FROM articles WHERE id = ?", (article,)
+        ).fetchone()
+        assert result["status"] == "partial"
+        assert row["audio_attempts"] == expected_attempts
+        assert row["stage"] == "shortlisted"
+
+    result = run_pass(working_synthesize)
+    row = conn.execute(
+        "SELECT audio_attempts, stage FROM articles WHERE id = ?", (article,)
+    ).fetchone()
+    assert result["status"] == "processed"
+    assert row["audio_attempts"] == 0
+    assert row["stage"] == "processed"
+
+
+def _lock_timeout_pass(conn, article, tmp_path, caplog, **kwargs):
+    """Run one process_article pass while another handle holds the lock."""
+    state_dir = core.state.state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    blocker = (state_dir / ".accessibility.lock").open("w")
+    try:
+        fcntl.flock(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        started = time.monotonic()
+        with caplog.at_level("WARNING"):
+            result = core.process_article(
+                conn,
+                article,
+                translate=lambda text, target="pt-BR": text,
+                simplify=lambda text: "Resumo simples.",
+                caption=lambda row: None,
+                synthesize=lambda text, out_path: str(out_path),
+                audio_dir=tmp_path / "audio",
+                **kwargs,
+            )
+        elapsed = time.monotonic() - started
+    finally:
+        fcntl.flock(blocker, fcntl.LOCK_UN)
+        blocker.close()
+    return result, elapsed
+
+
+def test_process_article_returns_cleanly_when_lock_is_held(
+    conn, add_source, add_article, tmp_path, monkeypatch, caplog
+):
+    """A held synthesis lock must time out and skip, not block or fail."""
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    monkeypatch.setattr(core, "MAX_LOCK_WAIT_SECONDS", 1)
+    monkeypatch.setattr(core, "LOCK_RETRY_DELAY", 0.1)
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+    conn.execute(
+        "UPDATE articles SET audio_attempts = 2 WHERE id = ?", (article,)
+    )
+    conn.commit()
+
+    result, elapsed = _lock_timeout_pass(conn, article, tmp_path, caplog)
+
+    row = conn.execute(
+        "SELECT stage, access_attempts, audio_attempts, audio_summary "
+        "FROM articles WHERE id = ?",
+        (article,),
+    ).fetchone()
+    assert result["status"] == "partial"
+    assert result["processed"] is False
+    assert row["stage"] == "shortlisted"
+    assert row["audio_summary"] is None
+    assert row["audio_attempts"] == 2  # a lock skip is not a failure
+    assert row["access_attempts"] == 0  # ...and the attempt is refunded
+    assert 0.9 <= elapsed < 5.0
+    assert "lock" in caplog.text.lower()
+
+
+def test_lock_timeout_at_final_attempt_is_refunded_not_failed(
+    conn, add_source, add_article, tmp_path, monkeypatch, caplog
+):
+    """A lock timeout on the third attempt must not consume it.
+
+    ``access_attempts`` is charged up-front so a hung or crashed run still
+    costs an attempt, but a lock-skip pass does no work: the attempt is
+    refunded, the stage never becomes ``access_failed`` and the article
+    stays eligible for the third real try.
+    """
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+    conn.execute(
+        "UPDATE articles SET access_attempts = 2 WHERE id = ?", (article,)
+    )
+    conn.commit()
+
+    result, elapsed = _lock_timeout_pass(
+        conn, article, tmp_path, caplog, lock_wait=0
+    )
+
+    row = conn.execute(
+        "SELECT stage, access_attempts FROM articles WHERE id = ?", (article,)
+    ).fetchone()
+    assert result["status"] == "partial"
+    assert result["lock_skipped"] is True
+    assert row["stage"] != "access_failed"
+    assert row["stage"] == "shortlisted"
+    assert row["access_attempts"] == 2  # refunded, not consumed
+    assert elapsed < 0.5  # lock_wait=0: a single non-blocking attempt
+
+
+def test_process_article_lock_wait_overrides_module_default(
+    conn, add_source, add_article, tmp_path, monkeypatch
+):
+    """``lock_wait`` is passed through to the synthesis lock for this call."""
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+    seen = []
+    real_lock = core._synthesis_lock
+
+    def spying_lock(lock_wait=None):
+        seen.append(lock_wait)
+        return real_lock(lock_wait=lock_wait)
+
+    monkeypatch.setattr(core, "_synthesis_lock", spying_lock)
+
+    core.process_article(
+        conn,
+        article,
+        translate=lambda text, target="pt-BR": text,
+        simplify=lambda text: "Resumo simples.",
+        caption=lambda row: None,
+        synthesize=lambda text, out_path: str(out_path),
+        audio_dir=tmp_path / "audio",
+        lock_wait=0,
+    )
+
+    assert seen == [0]

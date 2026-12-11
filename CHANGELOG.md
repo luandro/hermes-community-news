@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.1.5 (2026-12-11)
+
+Fix: TTS synthesis lock could starve the 18:00 daily post (dev `756d2e3`,
+BACKLOG ISSUE-1, Opus-reviewed APPROVE-WITH-CHANGES → APPROVE).
+
+- `bot/lib/accessibility.py`: the synthesis flock is now bounded
+  (`LOCK_EX|LOCK_NB`, retry every 0.5s for up to 120s); on timeout the
+  article's audio is skipped for the run — no failure is counted and
+  `audio_attempts` is left unchanged (already-computed text and audio
+  pointers are re-written; see BACKLOG ISSUE-2). New
+  `articles.audio_attempts` counter: synthesis failures stop consuming the
+  run budget after 3 consecutive failures; reset on success.
+- `access_attempts` is refunded when the lock times out — a lock wait can
+  no longer push an article to `access_failed` without synthesis ever
+  being attempted.
+- `bot/bin/post_daily.py`: the first item waits up to 120s for the lock;
+  after a timeout the remaining items do a non-blocking attempt only, so
+  the daily post can no longer queue ~10 minutes behind a stuck worker.
+- Schema migration: `articles.audio_attempts INT DEFAULT 0` (legacy DBs
+  upgraded in place).
+- Verified: 464 tests green at dev HEAD; lock-timeout tests fail without
+  the fix (mutation-checked).
+
 ## v1.1.4 (2026-12-10)
 
 Fix: silent full-audio degradation class (dev `79ecea7`, Opus-reviewed).

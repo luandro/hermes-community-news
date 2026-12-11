@@ -103,12 +103,23 @@ def _ensure_accessible(conn, items: list[dict[str, Any]]) -> None:
     Sequential and best-effort: one failing item is logged and skipped so the
     post still goes out with whatever text already exists.  An LLM timeout or
     connection failure ends the LLM work for this run.
+
+    The total lock wait is bounded: only the first item may wait up to
+    ``MAX_LOCK_WAIT_SECONDS`` for the synthesis lock; after one lock-timeout
+    skip every remaining item gets ``lock_wait=0`` (a single non-blocking
+    attempt), so a stuck worker delays the post by at most one full wait
+    instead of one per item.
     """
+    lock_wait = accessibility.MAX_LOCK_WAIT_SECONDS
     for item in items:
         if item.get("stage") == "processed":
             continue
         try:
-            accessibility.process_article(conn, item["id"])
+            result = accessibility.process_article(
+                conn, item["id"], lock_wait=lock_wait
+            )
+            if result.get("lock_skipped"):
+                lock_wait = 0
         except Exception as exc:
             log.warning(
                 "accessibility failed for article %s: %s; posting without full "

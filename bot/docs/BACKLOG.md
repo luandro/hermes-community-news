@@ -5,10 +5,10 @@ originating change. Filed locally: this repo has no GitHub remote.
 
 ---
 
-## ISSUE-1 (open, priority:high): TTS synthesis lock can starve the 18:00 daily post
+## ISSUE-1 (resolved, priority:high): TTS synthesis lock can starve the 18:00 daily post
 
 Filed 2026-12-10, from Opus 5 post-merge triage of commit 79ecea7
-(full-audio degradation fixes).
+(full-audio degradation fixes). Resolved in dev commit, pre-dist.
 
 **Problem.** `lib/accessibility.py:110` takes `fcntl.flock(LOCK_EX)` in
 blocking mode with no timeout. Since 79ecea7 each TTS chunk can take two
@@ -18,11 +18,15 @@ provider outage the lock is held for many minutes.
 
 **User-visible impact.** `bin/post_daily.py:111` calls
 `accessibility.process_article` inline (verified 2026-12-10) and therefore
-waits on the same lock with no limit. Worst case the 18:00 scheduled post is
-delayed or degrades silently. The serial accessibility cron compounds this:
-with no attempt counter, the same high-score articles are retried on every run
-for up to 36h (`CANDIDATE_RECENCY_HOURS`), each attempt costing the full
-timeout inside the lock.
+waited on the same lock with no limit — the real defect, since
+`access_attempts` (3 strikes to `access_failed`) already existed and bounded
+retry churn. Worst case the 18:00 scheduled post was delayed or degraded
+silently: one stuck worker could block each of the post's inline calls in
+turn, with per-post lock waits unbounded. The fix round bounded both: the
+flock acquisition is now `LOCK_EX | LOCK_NB` with a bounded retry loop
+(refunding `access_attempts` on a lock-timeout skip), and the daily post
+waits at most one `MAX_LOCK_WAIT_SECONDS` before falling back to
+non-blocking attempts for its remaining items.
 
 **Proposed fix (~1h).**
 1. Add an `audio_attempts` counter column; skip an article after N consecutive
@@ -36,3 +40,27 @@ timeout inside the lock.
   bounded to 36h (covered by the attempt-cap above).
 - `format_reply` logging warnings: only caller is the real send
   (`lib/dm.py:337`); revisit if a preview-only caller appears.
+
+---
+
+## ISSUE-2 (open, priority:medium): lock-timeout pass NULLs existing audio fields
+
+Filed 2026-12-11, from Opus 5 dist-PR review of the ISSUE-1 fix (756d2e3).
+
+**Problem.** On a synthesis-lock timeout, `_process_row` still runs its full
+`UPDATE`, writing `audio_full = NULL, audio_summary = NULL` (plus
+`title_pt`/`body_pt`/`summary_pt`/`processed_at` it just re-computed). If an
+earlier partial run had already saved summary audio (stage stayed
+`shortlisted` because full audio failed), the timeout pass erases it —
+`bin/post_daily.py` then posts that one edition without audio it already had.
+
+Self-healing (the next pass that acquires the lock finds the files on disk
+and restores the pointers), but it silently drops audio for one post, most
+likely exactly during a TTS outage when partial rows pile up.
+
+**Proposed fix (~30 min).** In the `_process_row` UPDATE, keep existing
+pointers on a timeout pass: `audio_full = COALESCE(?, audio_full)` and the
+same for `audio_summary` (with a test: pre-existing `audio_summary` survives
+a lock-timeout pass). Optionally also word the changelog/telemetry to say
+"no failure is counted; audio_attempts unchanged" rather than "nothing
+recorded".

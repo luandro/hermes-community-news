@@ -14,7 +14,11 @@ Schema notes
 * ``articles.stage`` moves through
   ``fetched -> deduped/filtered -> shortlisted -> processed``; stale
   ``shortlisted`` (48h) and ``deduped`` (7d) rows become ``expired``.
-  Three unsuccessful accessibility attempts end in ``access_failed``.
+  Three unsuccessful accessibility attempts end in ``access_failed``; audio
+  synthesis failures are counted separately in ``audio_attempts`` and at
+  three the article stops being an accessibility candidate.  That cap only
+  bites when ``MAX_AUDIO_ATTEMPTS < MAX_ACCESS_ATTEMPTS``:
+  ``access_attempts`` is never reset, so it reaches three first today.
 """
 
 from __future__ import annotations
@@ -87,6 +91,7 @@ CREATE TABLE IF NOT EXISTS articles (
     has_full      INT DEFAULT 1,
     download_attempts INT DEFAULT 0,
     access_attempts INT DEFAULT 0,
+    audio_attempts  INT DEFAULT 0,
     purged_at     TEXT,
     posted_at     TEXT,              -- set per item after its daily send succeeds
     embedding     BLOB               -- float32 vector for cross-source dedup
@@ -177,6 +182,7 @@ ARTICLE_COLUMN_MIGRATIONS = {
     "posted_at": "TEXT",
     "download_attempts": "INT DEFAULT 0",
     "access_attempts": "INT DEFAULT 0",
+    "audio_attempts": "INT DEFAULT 0",
 }
 
 

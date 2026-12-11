@@ -189,7 +189,7 @@ def _daily_setup(
 def test_ensure_accessible_skips_already_processed_items(monkeypatch):
     calls = []
 
-    def fake_process(conn, article_id):
+    def fake_process(conn, article_id, lock_wait=None):
         calls.append(article_id)
         return {"article_id": article_id, "status": "processed", "processed": True}
 
@@ -203,6 +203,38 @@ def test_ensure_accessible_skips_already_processed_items(monkeypatch):
     post_daily._ensure_accessible(object(), items)
 
     assert calls == [2, 3]
+
+
+def test_ensure_accessible_bounds_total_lock_wait_after_first_timeout(monkeypatch):
+    """After one lock-timeout skip the remaining items must not wait again.
+
+    Only the first item may wait ``MAX_LOCK_WAIT_SECONDS`` for the synthesis
+    lock; once that wait times out the rest get ``lock_wait=0`` (a single
+    non-blocking attempt) so the whole post waits at most one full timeout.
+    """
+    calls = []
+
+    def fake_process(conn, article_id, lock_wait=None):
+        calls.append((article_id, lock_wait))
+        lock_skipped = article_id == 1
+        return {
+            "article_id": article_id,
+            "status": "partial" if lock_skipped else "processed",
+            "processed": not lock_skipped,
+            "lock_skipped": lock_skipped,
+        }
+
+    monkeypatch.setattr(post_daily.accessibility, "process_article", fake_process)
+
+    items = [
+        {"id": 1, "stage": "shortlisted"},
+        {"id": 2, "stage": "shortlisted"},
+        {"id": 3, "stage": "shortlisted"},
+    ]
+    post_daily._ensure_accessible(object(), items)
+
+    max_wait = post_daily.accessibility.MAX_LOCK_WAIT_SECONDS
+    assert calls == [(1, max_wait), (2, 0), (3, 0)]
 
 
 def test_post_daily_processes_unprocessed_items_before_sending(
@@ -225,7 +257,7 @@ def test_post_daily_processes_unprocessed_items_before_sending(
     )
     events = []
 
-    def fake_process(conn, article_id):
+    def fake_process(conn, article_id, lock_wait=None):
         events.append(("process", article_id))
         conn.execute(
             "UPDATE articles SET summary_pt = ?, stage = 'processed' WHERE id = ?",
@@ -283,7 +315,7 @@ def test_post_daily_continues_when_accessibility_fails(
     calls = []
     sent = []
 
-    def fake_process(conn, article_id):
+    def fake_process(conn, article_id, lock_wait=None):
         calls.append(article_id)
         if article_id == first:
             raise RuntimeError("LLM/TTS exploded")
@@ -328,7 +360,7 @@ def test_post_daily_dry_run_does_not_process_or_write(
     )
     calls = []
 
-    def fake_process(conn, article_id):
+    def fake_process(conn, article_id, lock_wait=None):
         calls.append(article_id)
         conn.execute(
             "UPDATE articles SET summary_pt = ? WHERE id = ?",
