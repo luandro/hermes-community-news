@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.6 (2026-12-11)
+
+Fix: lock-timeout pass could NULL existing audio pointers (dev `f5828df`,
+BACKLOG ISSUE-2, Opus-reviewed APPROVE).
+
+- `bot/lib/accessibility.py`: the accessibility UPDATE now uses
+  `COALESCE(?, audio_full/audio_summary)` — a synthesis-lock timeout (or a
+  pass where synthesis produced nothing) keeps the pointers an earlier
+  partial pass saved, so the daily post can no longer send an edition
+  without audio it already had. The disk remains the source of truth: all
+  readers check `path.exists()`, `_non_empty_file` re-derives pointers,
+  and stage still advances only from what the current pass produced.
+- Verified: 465 tests green at dev HEAD; the new pointer-survival test
+  fails without the fix (mutation-checked).
+
 ## v1.1.5 (2026-12-11)
 
 Fix: TTS synthesis lock could starve the 18:00 daily post (dev `756d2e3`,
