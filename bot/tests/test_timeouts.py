@@ -182,7 +182,7 @@ def test_batch_continues_after_a_timeout(conn, add_source, add_article, monkeypa
 def test_post_daily_continues_after_an_article_error(conn, monkeypatch):
     seen = []
 
-    def process(conn, article_id):
+    def process(conn, article_id, lock_wait=None):
         seen.append(article_id)
         if article_id == 1:
             raise llm.LLMError("bad reply")

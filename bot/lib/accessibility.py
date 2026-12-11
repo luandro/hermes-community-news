@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import pathlib
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -39,10 +40,17 @@ log = logging.getLogger("accessibility")
 
 DEFAULT_MAX_PER_RUN = 15
 MAX_ACCESS_ATTEMPTS = 3
+MAX_AUDIO_ATTEMPTS = 3
 STAGE_FAILED = "access_failed"
 # Older shortlisted items are left to ``process.py`` (which expires them) so
 # the fixed daily budget is spent on stories that can still be posted.
 CANDIDATE_RECENCY_HOURS = 36
+# ``bin/post_daily.py`` runs :func:`process_article` inline before posting, so
+# the TTS lock must never block it unbounded: after ``MAX_LOCK_WAIT_SECONDS``
+# the article's audio is skipped for this run (recorded as neither failure
+# nor success, and the ``access_attempts`` charge is refunded).
+MAX_LOCK_WAIT_SECONDS = 120
+LOCK_RETRY_DELAY = 0.5
 AUDIO_DIR = runtime_root() / "data" / "audio"
 
 
@@ -58,7 +66,12 @@ def _max_per_run() -> int:
 
 
 def candidates(conn, limit: int, now: datetime | None = None) -> list[Any]:
-    """Recent shortlisted articles that still need the accessibility pass."""
+    """Recent shortlisted articles that still need the accessibility pass.
+
+    Articles whose audio synthesis already failed ``MAX_AUDIO_ATTEMPTS``
+    times are left out: they would burn the run budget retrying the same
+    expensive TTS calls inside the synthesis lock.
+    """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
@@ -68,11 +81,12 @@ def candidates(conn, limit: int, now: datetime | None = None) -> list[Any]:
         SELECT *
         FROM articles
         WHERE stage = 'shortlisted'
+          AND COALESCE(audio_attempts, 0) < ?
           AND COALESCE(NULLIF(published_at, ''), first_seen_at) >= ?
         ORDER BY score DESC, id ASC
         LIMIT ?
         """,
-        (cutoff, limit),
+        (MAX_AUDIO_ATTEMPTS, cutoff, limit),
     ).fetchall()
 
 
@@ -101,17 +115,42 @@ def _non_empty_file(path: pathlib.Path) -> bool:
 
 
 @contextlib.contextmanager
-def _synthesis_lock():
-    """Serialise TTS writes: chunked synthesis uses shared temp filenames."""
+def _synthesis_lock(lock_wait: int | None = None):
+    """Serialise TTS writes: chunked synthesis uses shared temp filenames.
+
+    Yields ``True`` when the exclusive lock was acquired.  While another
+    process holds it, acquisition is retried every ``LOCK_RETRY_DELAY``
+    seconds for up to ``MAX_LOCK_WAIT_SECONDS`` (or ``lock_wait`` seconds
+    when given; ``0`` means a single non-blocking attempt); on timeout this
+    yields ``False`` so the caller skips the audio for this run instead of
+    blocking (the daily post calls in line and must not starve).
+    """
+    max_wait = MAX_LOCK_WAIT_SECONDS if lock_wait is None else lock_wait
     directory = state.state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     lock_path = directory / ".accessibility.lock"
+    acquired = False
     with lock_path.open("w") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        deadline = time.monotonic() + max_wait
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    log.warning(
+                        "synthesis lock still held after %ds; skipping audio "
+                        "this run",
+                        max_wait,
+                    )
+                    break
+                time.sleep(LOCK_RETRY_DELAY)
         try:
-            yield
+            yield acquired
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _process_row(
@@ -124,7 +163,8 @@ def _process_row(
     synthesize: Callable[..., str | None],
     audio_dir: pathlib.Path,
     now: datetime,
-) -> bool:
+    lock_wait: int | None = None,
+) -> tuple[bool, bool]:
     article_id = row["id"]
     title = row["title"] or ""
     body = row["body"] or ""
@@ -162,19 +202,31 @@ def _process_row(
     summary_path = audio_dir / f"{article_id}_summary.ogg"
     audio_full = None
     audio_summary = None
-    with _synthesis_lock():
-        if body_pt or body:
-            if _non_empty_file(full_path):
-                audio_full = str(full_path)
-            else:
-                audio_full = synthesize(body_pt or body, full_path)
-        if summary_pt:
-            if _non_empty_file(summary_path):
-                audio_summary = str(summary_path)
-            else:
-                audio_summary = synthesize(
-                    tts.summarize_audio_text(summary_pt), summary_path
-                )
+    synthesis_failed = False
+    with _synthesis_lock(lock_wait) as lock_acquired:
+        if lock_acquired:
+            if body_pt or body:
+                if _non_empty_file(full_path):
+                    audio_full = str(full_path)
+                else:
+                    audio_full = synthesize(body_pt or body, full_path)
+                    synthesis_failed = synthesis_failed or audio_full is None
+            if summary_pt:
+                if _non_empty_file(summary_path):
+                    audio_summary = str(summary_path)
+                else:
+                    audio_summary = synthesize(
+                        tts.summarize_audio_text(summary_pt), summary_path
+                    )
+                    synthesis_failed = synthesis_failed or audio_summary is None
+
+    # ``None`` (lock timed out) leaves the counter untouched: the run was
+    # skipped, not failed.  Success resets it, a synthesis failure bumps it.
+    audio_attempts_next = None
+    if lock_acquired:
+        audio_attempts_next = (
+            (row["audio_attempts"] or 0) + 1 if synthesis_failed else 0
+        )
 
     audio_count = sum(1 for path in (audio_full, audio_summary) if path)
     # ``candidates`` only picks stage='shortlisted', so a missing full audio
@@ -196,7 +248,8 @@ def _process_row(
         """
         UPDATE articles
         SET title_pt = ?, body_pt = ?, summary_pt = ?, image_captions = ?,
-            audio_full = ?, audio_summary = ?, processed_at = ?, stage = ?
+            audio_full = ?, audio_summary = ?, processed_at = ?, stage = ?,
+            audio_attempts = COALESCE(?, audio_attempts)
         WHERE id = ?
         """,
         (
@@ -208,6 +261,7 @@ def _process_row(
             audio_summary,
             iso_utc(now),
             stage,
+            audio_attempts_next,
             article_id,
         ),
     )
@@ -218,7 +272,7 @@ def _process_row(
         title_status,
         audio_count,
     )
-    return stage == "processed"
+    return stage == "processed", not lock_acquired
 
 
 def _mark_failed(conn, article_id: int) -> None:
@@ -245,19 +299,30 @@ def process_article(
     synthesize: Callable[..., str | None] | None = None,
     now: datetime | None = None,
     audio_dir: str | os.PathLike[str] | None = None,
+    lock_wait: int | None = None,
 ) -> dict[str, Any]:
     """Run the accessibility pipeline for one article, idempotently.
 
-    Returns a result dict with ``article_id``, ``status`` and ``processed``:
+    Returns a result dict with ``article_id``, ``status``, ``processed`` and
+    ``lock_skipped``:
 
     * ``"missing"``   - no article with this id; nothing was done.
     * ``"skipped"``   - the article is already at ``stage='processed'``.
     * ``"processed"`` - summary and summary audio are available.
-    * ``"partial"``   - something was produced but the stage did not advance.
+    * ``"partial"``   - something was produced but the stage did not advance
+      (a synthesis-lock timeout lands here with ``lock_skipped=True``).
     * ``"failed"``    - the article is now ``stage='access_failed'``.
 
     Each pass is counted in ``access_attempts``; after
     ``MAX_ACCESS_ATTEMPTS`` unsuccessful ones the article is given up on.
+    Audio synthesis failures are counted separately in ``audio_attempts``
+    (reset on success); at ``MAX_AUDIO_ATTEMPTS`` the article stops being
+    an accessibility candidate.  A synthesis-lock timeout skips the audio
+    for this run and refunds the attempt counted above, so lock contention
+    alone can never exhaust ``access_attempts`` or mark the article failed.
+
+    ``lock_wait`` overrides ``MAX_LOCK_WAIT_SECONDS`` for this call;
+    ``0`` means a single non-blocking acquisition attempt.
 
     Raises ``RuntimeError`` when ``ZAI_API_KEY`` is unset and actual work would
     be required.  Other pipeline errors propagate to the caller so a single
@@ -271,18 +336,21 @@ def process_article(
             "article_id": int(article_id),
             "status": "missing",
             "processed": False,
+            "lock_skipped": False,
         }
     if row["stage"] == "processed":
         return {
             "article_id": int(article_id),
             "status": "skipped",
             "processed": True,
+            "lock_skipped": False,
         }
 
     failed = {
         "article_id": int(article_id),
         "status": "failed",
         "processed": False,
+        "lock_skipped": False,
     }
     if row["stage"] == STAGE_FAILED:
         return failed
@@ -310,8 +378,9 @@ def process_article(
     directory = pathlib.Path(audio_dir) if audio_dir is not None else AUDIO_DIR
 
     processed = False
+    lock_skipped = False
     try:
-        processed = _process_row(
+        processed, lock_skipped = _process_row(
             conn,
             row,
             translate=translate,
@@ -320,16 +389,30 @@ def process_article(
             synthesize=synthesize,
             audio_dir=directory,
             now=now,
+            lock_wait=lock_wait,
         )
     finally:
-        if not processed and attempts >= MAX_ACCESS_ATTEMPTS:
+        if lock_skipped:
+            # The pass did no audio work (the lock was never acquired), so
+            # the attempt charged up-front is refunded: lock contention
+            # alone must not eat into MAX_ACCESS_ATTEMPTS.  A hang or crash
+            # mid-pass still consumes one - that is what the up-front
+            # charge is for.
+            conn.execute(
+                "UPDATE articles SET access_attempts = access_attempts - 1 "
+                "WHERE id = ?",
+                (row["id"],),
+            )
+            conn.commit()
+        elif not processed and attempts >= MAX_ACCESS_ATTEMPTS:
             _mark_failed(conn, row["id"])
-    if not processed and attempts >= MAX_ACCESS_ATTEMPTS:
+    if not lock_skipped and not processed and attempts >= MAX_ACCESS_ATTEMPTS:
         return failed
     return {
         "article_id": int(article_id),
         "status": "processed" if processed else "partial",
         "processed": processed,
+        "lock_skipped": lock_skipped,
     }
 
 
