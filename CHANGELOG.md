@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.7 (2026-12-11)
+
+Fix: a single transient network blip could kill a Telegram send (dev
+`2b1ec11`, from the cn-weekly 2026-W50 SSL-handshake-timeout failure;
+co-reviewed codex gpt-6.1-terra APPROVE-WITH-CHANGES → APPROVE).
+
+- `bot/lib/telegram.py`: `_post` retries `httpx.TransportError`
+  (SSL/connect/read timeouts, connection reset) up to 3 attempts with
+  2s/8s backoff. API-level errors (4xx/5xx/ok:false) keep failing fast
+  without consuming the retry budget. A replay can duplicate a message in
+  the rare processed-but-response-lost case — accepted (the Bot API has
+  no idempotency key; a duplicate post beats a missing one).
+- `bot/tests/test_telegram.py`: 7 tests — retry-then-success, full
+  backoff sequence, exhaustion, real 400/500 fail-fast, message-format
+  pin.
+- Verified: 472 tests green at dev HEAD; the 3 new retry tests fail
+  without the fix (mutation-checked).
+
 ## v1.1.6 (2026-12-11)
 
 Fix: lock-timeout pass could NULL existing audio pointers (dev `f5828df`,
