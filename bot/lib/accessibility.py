@@ -244,11 +244,17 @@ def _process_row(
             article_id,
             stage,
         )
+    # COALESCE keeps any existing audio pointer when this pass produced none
+    # (a lock-timeout pass, or synthesis returning nothing): erasing it would
+    # drop audio an earlier partial run already saved while the file is still
+    # on disk and would be reused by _non_empty_file on the next pass.
     conn.execute(
         """
         UPDATE articles
         SET title_pt = ?, body_pt = ?, summary_pt = ?, image_captions = ?,
-            audio_full = ?, audio_summary = ?, processed_at = ?, stage = ?,
+            audio_full = COALESCE(?, audio_full),
+            audio_summary = COALESCE(?, audio_summary),
+            processed_at = ?, stage = ?,
             audio_attempts = COALESCE(?, audio_attempts)
         WHERE id = ?
         """,

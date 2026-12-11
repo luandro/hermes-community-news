@@ -728,6 +728,54 @@ def test_process_article_returns_cleanly_when_lock_is_held(
     assert "lock" in caplog.text.lower()
 
 
+def test_lock_timeout_preserves_existing_audio_pointers(
+    conn, add_source, add_article, tmp_path, monkeypatch, caplog
+):
+    """A lock-timeout pass must not NULL audio saved by an earlier partial.
+
+    An article whose summary audio was already synthesized (stage still
+    ``shortlisted`` because full audio is missing) keeps its pointer when a
+    later pass skips audio entirely: the UPDATE must COALESCE over the
+    existing columns instead of overwriting them with NULL (ISSUE-2).
+    """
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    monkeypatch.setattr(core, "MAX_LOCK_WAIT_SECONDS", 1)
+    monkeypatch.setattr(core, "LOCK_RETRY_DELAY", 0.1)
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+    summary_file = audio_dir / f"{article}_summary.ogg"
+    summary_file.write_bytes(b"OggSsummary")
+    saved_pointer = str(summary_file)
+    conn.execute(
+        "UPDATE articles SET audio_summary = ?, audio_attempts = 1 WHERE id = ?",
+        (saved_pointer, article),
+    )
+    conn.commit()
+
+    result, _elapsed = _lock_timeout_pass(conn, article, tmp_path, caplog)
+
+    row = conn.execute(
+        "SELECT stage, audio_full, audio_summary, audio_attempts "
+        "FROM articles WHERE id = ?",
+        (article,),
+    ).fetchone()
+    assert result["status"] == "partial"
+    assert result["lock_skipped"] is True
+    assert row["audio_summary"] == saved_pointer  # pointer survives the skip
+    assert row["audio_full"] is None  # nothing existed, nothing appears
+    assert row["stage"] == "shortlisted"
+    assert row["audio_attempts"] == 1  # a lock skip is not a failure
+
+
 def test_lock_timeout_at_final_attempt_is_refunded_not_failed(
     conn, add_source, add_article, tmp_path, monkeypatch, caplog
 ):

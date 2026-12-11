@@ -43,7 +43,12 @@ non-blocking attempts for its remaining items.
 
 ---
 
-## ISSUE-2 (open, priority:medium): lock-timeout pass NULLs existing audio fields
+## ISSUE-2 (resolved, priority:medium): lock-timeout pass NULLs existing audio fields
+
+Resolved in dev commit, pre-dist: the `_process_row` UPDATE now writes
+`audio_full = COALESCE(?, audio_full)` / `audio_summary = COALESCE(?, audio_summary)`,
+so a pass that produced no audio (lock timeout) keeps existing pointers.
+Regression test: `test_lock_timeout_preserves_existing_audio_pointers`.
 
 Filed 2026-12-11, from Opus 5 dist-PR review of the ISSUE-1 fix (756d2e3).
 
