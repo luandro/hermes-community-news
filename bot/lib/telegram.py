@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import pathlib
+import time
 
 import httpx
 
@@ -14,10 +15,19 @@ from .config import bot_token
 for _name in ("httpx", "httpcore"):
     logging.getLogger(_name).setLevel(logging.WARNING)
 
+log = logging.getLogger("telegram")
+
 TELEGRAM_LIMIT = 4096
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
 # Backwards-compatible alias for the old module-level constant.
 API_URL = API_BASE.format(token="{token}", method="sendMessage")
+
+# Transport-level retries for _post: SSL/connect/read timeouts and
+# connection resets are usually transient, so the request is replayed --
+# accepting that a replay may duplicate an already-delivered message.
+TELEGRAM_SEND_RETRIES = 3
+TELEGRAM_RETRY_DELAYS = (2, 8)
+_sleep = time.sleep
 
 
 class TelegramError(RuntimeError):
@@ -61,15 +71,46 @@ def _post(
     else:
         request_kwargs["json"] = payload
 
-    try:
-        if client is not None:
-            response = client.post(url, **request_kwargs)
-        else:
-            response = httpx.post(url, **request_kwargs)
-    except TelegramError:
-        raise
-    except Exception as exc:
-        raise TelegramError(f"Telegram request failed: {exc}") from exc
+    # Transport-level failures (httpx.TransportError: SSL/connect/read
+    # timeouts, connection reset) are retried because they are usually
+    # transient.  A replay is not guaranteed safe: on a read timeout or
+    # connection reset the server may have already processed the send and
+    # only the answer was lost, so a retry can duplicate the message.
+    # That risk is accepted because the Bot API has no idempotency key
+    # and a duplicate post beats a missing one.  API-level errors
+    # (HTTP 4xx/5xx or ok:false) are the server answering; 5xx and
+    # ok:false can be transient, but they are deliberately not retried,
+    # keeping caller-visible failure semantics: fail fast without
+    # consuming the retry budget or sleeping.
+    last_transport_error: Exception | None = None
+    for attempt in range(1, TELEGRAM_SEND_RETRIES + 1):
+        try:
+            if client is not None:
+                response = client.post(url, **request_kwargs)
+            else:
+                response = httpx.post(url, **request_kwargs)
+            break
+        except TelegramError:
+            raise
+        except httpx.TransportError as exc:
+            last_transport_error = exc
+            if attempt < TELEGRAM_SEND_RETRIES:
+                delay = TELEGRAM_RETRY_DELAYS[
+                    min(attempt - 1, len(TELEGRAM_RETRY_DELAYS) - 1)
+                ]
+                log.warning(
+                    "telegram transport error, retry %d/%d: %s",
+                    attempt,
+                    TELEGRAM_SEND_RETRIES,
+                    exc,
+                )
+                _sleep(delay)
+        except Exception as exc:
+            raise TelegramError(f"Telegram request failed: {exc}") from exc
+    else:
+        raise TelegramError(
+            f"Telegram request failed: {last_transport_error}"
+        ) from last_transport_error
 
     try:
         body = response.json()
