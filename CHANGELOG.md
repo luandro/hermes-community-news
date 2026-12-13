@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.2.0 (2026-12-12)
+
+Feature: weekly recap v2 — photo album + two-host podcast (dev `4faacd1`,
+`42ccce4`, `e19920b`; Opus-reviewed APPROVE each phase, AWC → APPROVE on
+both fix rounds).
+
+The Friday `Resumo da semana` is now three independent sends, text first:
+
+- **Text with links** (`bot/lib/telegram.py`, `bot/bin/post_weekly.py`):
+  `parse_mode=HTML` headlines link to the article URL.
+- **Photo album** (`weekly_photos` claim): week's photos downloaded and
+  validated locally (JPEG/PNG sniff, streamed 10 MB cap, PNG IHDR
+  dimension limits, album cap 10) and sent as a `sendMediaGroup` album
+  with numbered captions matching the text list. Transport retries
+  disabled on media uploads — a replayed upload can double-post a whole
+  album. Ambiguous upload failures (read timeout after body sent) close
+  the claim as sent so a rerun can never re-upload; definite rejections
+  mark it failed for rerun. Photo failures never fail the run.
+- **Two-host podcast** (`weekly_audio` claim): ~4.5 min OGG/Opus voice
+  note, Matinta + guest alternating per segment over the week's 10 items.
+  Script from one chat_json call with per-segment validation (id match,
+  250–600 chars, whole-word grounding against `summary_pt`) and template
+  fallback; intro/outro template-locked. Synthesis: Canora Portuguese
+  (beatriz/rafael) by default with per-turn edge-tts fallback, sentence-
+  chunked to the model's phoneme budget; uniform-format concat, cached,
+  `.pending`-promoted only after the intro and >30 %-failure checks pass
+  inside the shared synthesis lock. Same ambiguous-failure claim
+  semantics as photos. `CN_WEEKLY_PHOTOS` / `CN_WEEKLY_PODCAST` gates
+  (default on); podcast skipped under 3 items.
+- `scripts/setup_canora.sh`: idempotent no-root setup for the Canora
+  engine (torch-cpu + kokoro + model files + extracted espeak-ng).
+- Tests: 562 at dev HEAD (491 → 562 across the three phases); new
+  suites mutation-checked (budget sabotage, fallback-breaking, grounding
+  substring attacks all flip tests RED). Verified in a prod-accurate
+  E2E: 10 live items → 4:31 ogg, zero per-turn voice fallbacks.
+- Media retries (photos/podcast) reuse the exact item selection the
+  posted text recap numbered (`posts.selection` JSON ids in recap order,
+  guarded migration; purged items drop without re-ranking) — closes the
+  P2 flagged independently by codex and CodeRabbit on the review.
+
 ## v1.1.7 (2026-12-11)
 
 Fix: a single transient network blip could kill a Telegram send (dev

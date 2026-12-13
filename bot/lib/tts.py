@@ -24,9 +24,22 @@ try:  # pragma: no cover - exercised through mocks in tests
 except ImportError:  # pragma: no cover - graceful when the extra is absent
     edge_tts = None  # type: ignore[assignment]
 
+from .canora import CanoraUnavailable
+
 log = logging.getLogger("tts")
 
 DEFAULT_VOICE = "pt-BR-FranciscaNeural"
+# Weekly podcast dialogue voices (phase 2b: Canora beatriz/rafael + fallback).
+DEFAULT_VOICE_MATINTA = "pt-BR-FranciscaNeural"
+DEFAULT_VOICE_ZE = "pt-BR-AntonioNeural"
+VOICE_ENV_MATINTA = "CN_WEEKLY_VOICE_MATINTA"
+VOICE_ENV_ZE = "CN_WEEKLY_VOICE_ZE"
+# Dialogue TTS engine selection (phase 2b): 'canora' (default) or 'edge'.
+ENGINE_ENV = "CN_WEEKLY_ENGINE"
+CANORA_ENGINE = "canora"
+EDGE_ENGINE = "edge"
+CANORA_VOICES = {"matinta": "beatriz", "ze": "rafael"}
+DIALOGUE_GAP_SECONDS = 0.7  # silence between dialogue turns
 CHUNK_CHARS = 3000
 CONNECT_TIMEOUT = 10
 RECEIVE_TIMEOUT = 120
@@ -256,3 +269,228 @@ def synthesize(
             f"tts_error:{type(exc).__name__}", "text-to-speech failed: %s", exc
         )
         return None
+
+
+# --- weekly podcast dialogue (weekly-v2 phase 2a) ---------------------------
+
+_SPEAKER_VOICE_DEFAULTS = {
+    "matinta": DEFAULT_VOICE_MATINTA,
+    "ze": DEFAULT_VOICE_ZE,
+}
+_SPEAKER_VOICE_ENV = {
+    "matinta": VOICE_ENV_MATINTA,
+    "ze": VOICE_ENV_ZE,
+}
+
+
+def _voice_for(speaker: str) -> str:
+    """Resolve one dialogue voice: env override, else the speaker default."""
+    key = speaker if speaker in _SPEAKER_VOICE_DEFAULTS else "ze"
+    return os.environ.get(_SPEAKER_VOICE_ENV[key]) or _SPEAKER_VOICE_DEFAULTS[key]
+
+
+def _engine_name() -> str:
+    """``CN_WEEKLY_ENGINE`` selects the dialogue engine; canora is default.
+
+    A typo'd value silently meant edge-tts before; now it is named in a
+    once-per-process warning (anything but 'canora' selects edge-tts).
+    """
+    name = (os.environ.get(ENGINE_ENV) or CANORA_ENGINE).strip().lower()
+    name = name or CANORA_ENGINE
+    if name not in (CANORA_ENGINE, EDGE_ENGINE):
+        _log_once(
+            "unknown_weekly_engine",
+            "unknown %s=%r (expected %r or %r); using edge-tts",
+            ENGINE_ENV,
+            name,
+            CANORA_ENGINE,
+            EDGE_ENGINE,
+        )
+    return name
+
+
+def _synthesize_turn(
+    speaker: str, text: str, path: str | os.PathLike[str]
+) -> str | None:
+    """Synthesize one dialogue turn with the speaker's voice.
+
+    This is the engine seam for the podcast: Canora (beatriz/rafael) is the
+    default and falls back to the edge-tts :func:`synthesize` path (with one
+    logged warning) whenever the engine is unavailable -- missing deps,
+    model files or espeak.  ``CN_WEEKLY_ENGINE=edge`` skips Canora entirely.
+    """
+    if _engine_name() == CANORA_ENGINE:
+        try:
+            from . import canora  # heavy deps stay lazy inside the engine
+
+            return canora.CanoraTTS().synthesize(
+                text, CANORA_VOICES.get(speaker, CANORA_VOICES["ze"]), path
+            )
+        except CanoraUnavailable as exc:
+            _log_once(
+                "canora_unavailable",
+                "Canora engine unavailable (%s); using edge-tts for this turn",
+                exc,
+            )
+    return synthesize(text, path, voice=_voice_for(speaker))
+
+
+def _concat_with_gaps(parts: list[pathlib.Path], out: pathlib.Path) -> str:
+    """Concatenate ``parts`` into ``out`` with silence gaps between turns.
+
+    With ffmpeg every turn is first normalized to a uniform 24 kHz mono WAV
+    intermediate (Canora emits WAV, edge-tts MP3/OGG -- the concat demuxer
+    must never see mixed containers), the turns are interleaved with a
+    ``DIALOGUE_GAP_SECONDS`` mono WAV silence and re-encoded as one
+    OGG/Opus 32k mono file.  Without ffmpeg the parts are byte-concatenated
+    into an ``.mp3`` (no gaps -- edge-tts parts are raw MP3 streams) and
+    only when they share one format: mixed formats are refused rather than
+    silently glued into garbage.  Every temporary (gap, normalized turns,
+    concat listing, tmp final, part files) is removed either way.
+    """
+    ffmpeg = shutil.which("ffmpeg")
+    listing = out.with_name(f".{out.stem}_concat.txt")
+    gap = out.with_name(f".{out.stem}_gap.wav")
+    merged = out if ffmpeg else out.with_suffix(".mp3")
+    final_tmp = _tmp_sibling(merged)
+    normalized: list[pathlib.Path] = []
+    try:
+        if ffmpeg is None:
+            formats = sorted({part.suffix.lower() for part in parts})
+            if len(formats) > 1:
+                raise ValueError(
+                    f"mixed dialogue turn formats {formats}; ffmpeg is required"
+                )
+            _log_once(
+                "no_ffmpeg_dialogue",
+                "ffmpeg not found; concatenating dialogue without gaps: %s",
+                merged,
+            )
+            with final_tmp.open("wb") as sink:
+                for part in parts:
+                    sink.write(part.read_bytes())
+        else:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=channel_layout=mono:sample_rate=24000",
+                    "-t",
+                    str(DIALOGUE_GAP_SECONDS),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(gap),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=FFMPEG_TIMEOUT,
+            )
+            entries: list[pathlib.Path] = []
+            for part in parts:
+                if entries:
+                    entries.append(gap)
+                turn = part.with_name(f"{part.stem}.norm.wav")
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(part),
+                        "-ar",
+                        "24000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(turn),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=FFMPEG_TIMEOUT,
+                )
+                normalized.append(turn)
+                entries.append(turn)
+            listing.write_text(
+                "".join(f"file '{entry}'\n" for entry in entries), encoding="utf-8"
+            )
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(listing),
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    "32k",
+                    "-ac",
+                    "1",
+                    "-application",
+                    "voip",
+                    str(final_tmp),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=FFMPEG_TIMEOUT,
+            )
+        os.replace(final_tmp, merged)
+        return str(merged)
+    except Exception:
+        final_tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        listing.unlink(missing_ok=True)
+        gap.unlink(missing_ok=True)
+        for turn in normalized:
+            turn.unlink(missing_ok=True)
+        for part in parts:
+            part.unlink(missing_ok=True)
+            part.with_suffix(".mp3").unlink(missing_ok=True)
+            part.with_suffix(".wav").unlink(missing_ok=True)
+
+
+def dialogue_synthesize(
+    turns: list[tuple[str, str]],
+    out_path: str | os.PathLike[str],
+) -> tuple[str | None, list[bool]]:
+    """Synthesize a dialogue of ``[(speaker, text), ...]`` turns to one file.
+
+    Each turn is synthesized separately through :func:`_synthesize_turn`
+    (failures never abort the rest) and the surviving parts are concatenated
+    with 0.7s silence gaps.  Returns ``(final_path_or_None, per_turn_ok)``
+    so the caller can apply its failure budget.
+    """
+    out = pathlib.Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    flags: list[bool] = []
+    parts: list[pathlib.Path] = []
+    for index, (speaker, text) in enumerate(turns):
+        part = out.with_name(f".{out.stem}_turn{index:02d}.ogg")
+        ok = False
+        try:
+            produced = _synthesize_turn(speaker, text, part)
+            if produced and pathlib.Path(produced).stat().st_size > 0:
+                parts.append(pathlib.Path(produced))
+                ok = True
+        except Exception as exc:
+            _log_once(
+                f"dialogue_turn:{index}", "turn %d synthesis failed: %s", index, exc
+            )
+        flags.append(ok)
+    if not parts:
+        return None, flags
+    try:
+        final = _concat_with_gaps(parts, out)
+    except Exception as exc:
+        _log_once(
+            f"dialogue_concat:{type(exc).__name__}", "dialogue concat failed: %s", exc
+        )
+        return None, flags
+    return final, flags

@@ -160,6 +160,7 @@ def add_article(conn):
         audio_full=None,
         audio_summary=None,
         message_id=None,
+        images=None,
     ):
         counter[0] += 1
         title = title or f"Article {counter[0]}"
@@ -173,8 +174,8 @@ def add_article(conn):
                  first_seen_at, cluster_id, score, stage, has_full, purged_at,
                  region_amazon, region_conf, body, body_lang, downloaded_at,
                  title_pt, body_pt, summary_pt, audio_full, audio_summary,
-                 message_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 message_id, images)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 url_hash,
@@ -201,6 +202,7 @@ def add_article(conn):
                 audio_full,
                 audio_summary,
                 message_id,
+                json.dumps(images) if images else None,
             ),
         )
         conn.commit()

@@ -1,6 +1,8 @@
 data/raw/
 data/text/
 data/audio/
+data/models/
+data/espeak-ng/
 db/*.sqlite*
 state/
 logs/

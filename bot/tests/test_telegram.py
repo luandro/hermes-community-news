@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
 from lib import telegram
-from lib.telegram import TelegramError, send_message
+from lib.telegram import (
+    TelegramError,
+    send_media_group,
+    send_message,
+    send_photo,
+)
 
 
 @pytest.fixture
@@ -124,3 +131,164 @@ def test_two_transport_failures_then_success_uses_full_backoff(sleeps):
         assert send_message("1", "hi", token="T", client=client) == "42"
     assert len(transport.requests) == 3
     assert sleeps == [2, 8]
+
+
+# --- photo / media-group uploads (weekly photos) -------------------------
+
+
+def test_send_photo_posts_multipart_body(fake_telegram_client, sleeps):
+    client = fake_telegram_client([{"ok": True, "result": {"message_id": 77}}])
+
+    assert (
+        send_photo("1", b"JPEGDATA", "p1.jpg", caption="1 · T — F", token="T", client=client)
+        == "77"
+    )
+
+    call = client.calls[0]
+    assert call["method"] == "sendPhoto"
+    assert "json" not in call  # multipart, not a JSON body
+    assert call["data"] == {"chat_id": "1", "caption": "1 · T — F"}
+    assert call["files"] == {"photo": ("p1.jpg", b"JPEGDATA", "image/jpeg")}
+
+
+def test_send_media_group_shapes_attach_refs_and_captions(fake_telegram_client, sleeps):
+    client = fake_telegram_client(
+        [{"ok": True, "result": [{"message_id": 81}, {"message_id": 82}]}]
+    )
+    photos = [
+        (b"J1", "p1.jpg", "📸 Fotos da semana\n1 · A — S"),
+        (b"P2", "p2.png", "2 · B — S"),
+    ]
+
+    ids = send_media_group("1", photos, token="T", client=client)
+
+    assert ids == ["81", "82"]
+    call = client.calls[0]
+    assert call["method"] == "sendMediaGroup"
+    assert "json" not in call
+    assert call["data"]["chat_id"] == "1"
+    assert json.loads(call["data"]["media"]) == [
+        {"type": "photo", "media": "attach://photo0", "caption": "📸 Fotos da semana\n1 · A — S"},
+        {"type": "photo", "media": "attach://photo1", "caption": "2 · B — S"},
+    ]
+    assert call["files"] == {
+        "photo0": ("p1.jpg", b"J1", "image/jpeg"),
+        "photo1": ("p2.png", b"P2", "image/png"),
+    }
+
+
+def test_send_photo_transport_error_does_not_retry(fake_telegram_client, sleeps):
+    client = fake_telegram_client([httpx.ConnectError("connection reset by peer")])
+
+    with pytest.raises(TelegramError) as excinfo:
+        send_photo("1", b"J", "p.jpg", token="T", client=client)
+
+    assert "Telegram request failed: connection reset by peer" in str(excinfo.value)
+    assert len(client.calls) == 1
+    assert sleeps == []
+
+
+def test_send_media_group_transport_error_does_not_retry(fake_telegram_client, sleeps):
+    client = fake_telegram_client([httpx.ConnectTimeout("ssl handshake timed out")])
+
+    with pytest.raises(TelegramError) as excinfo:
+        send_media_group("1", [(b"J", "p.jpg", "cap")], token="T", client=client)
+
+    assert "Telegram request failed: ssl handshake timed out" in str(excinfo.value)
+    assert len(client.calls) == 1
+    assert sleeps == []
+
+
+# --- voice / audio uploads: retries by default, opt-out for the podcast ---
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [telegram.send_voice, telegram.send_audio],
+    ids=["voice", "audio"],
+)
+def test_voice_and_audio_uploads_retry_transport_errors_by_default(
+    fake_telegram_client, sleeps, tmp_path, sender
+):
+    """Daily/DM audio uploads keep transport retries (post_daily, lib/dm).
+
+    Only the weekly podcast opts out via ``retry=False``: there a replayed
+    upload could double-post the whole voice note.
+    """
+    audio = tmp_path / "7_summary.ogg"
+    audio.write_bytes(b"OggS")
+    client = fake_telegram_client(
+        [
+            httpx.ConnectError("connection reset by peer"),
+            {"ok": True, "result": {"message_id": 6}},
+        ]
+    )
+
+    assert sender("1", audio, token="T", client=client) == "6"
+
+    assert len(client.calls) == 2
+    assert sleeps == [2]
+
+
+def test_daily_summary_voice_upload_retries_transport_blip(
+    fake_telegram_client, sleeps, tmp_path
+):
+    """Regression for bin/post_daily.py: a captioned summary voice note
+    (the exact call shape of ``_send_summary_voice``) must survive one
+    connection blip instead of being lost to a single attempt."""
+    audio = tmp_path / "12_summary.ogg"
+    audio.write_bytes(b"OggS")
+    client = fake_telegram_client(
+        [
+            httpx.ConnectTimeout("ssl handshake timed out"),
+            {"ok": True, "result": {"message_id": 13}},
+        ]
+    )
+
+    assert (
+        telegram.send_voice("1", audio, caption="🔊 Título", token="T", client=client)
+        == "13"
+    )
+
+    assert len(client.calls) == 2
+    assert sleeps == [2]
+
+
+def test_send_voice_retry_false_uploads_exactly_once(
+    fake_telegram_client, sleeps, tmp_path
+):
+    """The weekly podcast opt-out: a replayed upload can double-post the
+    note, so ``retry=False`` must mean a single attempt, no sleeps."""
+    audio = tmp_path / "weekly.ogg"
+    audio.write_bytes(b"OggS")
+    client = fake_telegram_client([httpx.ReadTimeout("read timed out")])
+
+    with pytest.raises(TelegramError) as excinfo:
+        telegram.send_voice("1", audio, token="T", client=client, retry=False)
+
+    assert "Telegram request failed: read timed out" in str(excinfo.value)
+    assert len(client.calls) == 1
+    assert sleeps == []
+
+
+def test_send_photo_truncates_caption_to_1024(fake_telegram_client):
+    client = fake_telegram_client()
+
+    send_photo("1", b"J", "p.jpg", caption="x" * 2000, token="T", client=client)
+
+    caption = client.calls[0]["data"]["caption"]
+    assert len(caption) == 1024
+    assert caption.endswith("…")
+
+
+def test_send_media_group_truncates_first_caption_to_1024(fake_telegram_client):
+    # sendMediaGroup answers with a list of messages, one per photo.
+    client = fake_telegram_client([{"ok": True, "result": [{"message_id": 90}]}])
+    long_caption = "📸 Fotos da semana\n" + "y" * 2000  # header must survive, tail must go
+
+    send_media_group("1", [(b"J", "p.jpg", long_caption)], token="T", client=client)
+
+    media = json.loads(client.calls[0]["data"]["media"])
+    assert len(media[0]["caption"]) == 1024
+    assert media[0]["caption"].startswith("📸 Fotos da semana\n")
+    assert media[0]["caption"].endswith("…")

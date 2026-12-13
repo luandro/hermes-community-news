@@ -23,13 +23,10 @@ partial result keeps the previous stage.
 
 from __future__ import annotations
 
-import contextlib
-import fcntl
 import json
 import logging
 import os
 import pathlib
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -114,43 +111,15 @@ def _non_empty_file(path: pathlib.Path) -> bool:
         return False
 
 
-@contextlib.contextmanager
 def _synthesis_lock(lock_wait: int | None = None):
-    """Serialise TTS writes: chunked synthesis uses shared temp filenames.
+    """The shared TTS lock (see :func:`lib.state.synthesis_lock`).
 
-    Yields ``True`` when the exclusive lock was acquired.  While another
-    process holds it, acquisition is retried every ``LOCK_RETRY_DELAY``
-    seconds for up to ``MAX_LOCK_WAIT_SECONDS`` (or ``lock_wait`` seconds
-    when given; ``0`` means a single non-blocking attempt); on timeout this
-    yields ``False`` so the caller skips the audio for this run instead of
-    blocking (the daily post calls in line and must not starve).
+    A thin forwarder so the module-level ``MAX_LOCK_WAIT_SECONDS`` and
+    ``LOCK_RETRY_DELAY`` stay the defaults (tests patch them here).
     """
-    max_wait = MAX_LOCK_WAIT_SECONDS if lock_wait is None else lock_wait
-    directory = state.state_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    lock_path = directory / ".accessibility.lock"
-    acquired = False
-    with lock_path.open("w") as handle:
-        deadline = time.monotonic() + max_wait
-        while True:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    log.warning(
-                        "synthesis lock still held after %ds; skipping audio "
-                        "this run",
-                        max_wait,
-                    )
-                    break
-                time.sleep(LOCK_RETRY_DELAY)
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    return state.synthesis_lock(
+        lock_wait, max_wait=MAX_LOCK_WAIT_SECONDS, retry_delay=LOCK_RETRY_DELAY
+    )
 
 
 def _process_row(

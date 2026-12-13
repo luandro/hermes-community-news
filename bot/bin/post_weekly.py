@@ -1,10 +1,25 @@
 #!/usr/bin/env python3
-"""Send the weekly recap as one Telegram message.
+"""Send the weekly recap as one Telegram message, then a photo album.
 
 The window is the last seven days (the Friday 18:00 cron run anchors it to
 that instant) and the claim is the ISO week (``2026-W49``), so a retry after a
-successful send is harmless.  A failed send deletes its claim row so the next
-run can try again.
+successful send is harmless.  A failed text send deletes its claim row so the
+next run can try again.
+
+Photos follow the text as a second, independent claim (``weekly_photos``):
+an album when at least two photos are usable, a single photo when exactly
+one is, and nothing otherwise.  A photo failure is a warning, never exit 1.
+It marks its claim ``failed`` (same-week rerun retries) only when the
+upload definitely did not reach Telegram; an ambiguous transport outcome
+-- a read timeout *after* the body was sent may mean the album is already
+live -- closes the claim as ``sent`` so no rerun can duplicate it.
+
+The podcast follows as a third claim (``weekly_audio``): one OGG/Opus voice
+note of the recap as a Matinta/Zé dialogue (see :mod:`lib.podcast`).  Same
+rules as the photos: only after a fresh sent text recap, a failure is a
+warning (never exit 1), a definite upload rejection marks the claim
+``failed`` for a same-week rerun and an ambiguous outcome closes it as
+``sent`` so a maybe-live voice note is never re-uploaded.
 
 Usage::
 
@@ -15,18 +30,21 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
+
+import httpx
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from lib import db, telegram  # noqa: E402
+from lib import db, podcast, telegram  # noqa: E402
 from lib.select import (  # noqa: E402
     claim_post,
     finish_post,
@@ -37,6 +55,33 @@ from lib.select import (  # noqa: E402
 from lib.util import iso_utc, parse_iso  # noqa: E402
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+# Photos only follow a text recap sent at most this long ago; an older recap
+# (e.g. a manual rerun days later) gets no album.  Module-level so tests and
+# ops can patch it.
+WEEKLY_PHOTOS_STALENESS = timedelta(hours=6)
+# The podcast follows the same freshness rule as the photos.
+WEEKLY_AUDIO_STALENESS = timedelta(hours=6)
+PHOTO_DOWNLOAD_TIMEOUT = 20.0
+PHOTO_MAX_BYTES = 10 * 1024 * 1024  # Telegram per-photo upload limit
+# Telegram rejects PHOTO_INVALID_DIMENSIONS (one bad photo fails the whole
+# album forever): width + height must not exceed 10000 and the aspect ratio
+# is capped at 20.  Only PNG dimensions are sniffed for now (IHDR is at a
+# fixed offset); JPEG needs an SOF-marker walk -- deferred to phase 2.
+PHOTO_MAX_DIMENSION_SUM = 10000
+PHOTO_MAX_ASPECT_RATIO = 20.0
+# sendMediaGroup hard max; the cap keeps a raised select_weekly limit from
+# producing a 10+ album (a 400 the rerun would hit forever).
+PHOTO_ALBUM_LIMIT = 10
+PHOTOS_ENV = "CN_WEEKLY_PHOTOS"
+WEEKLY_PHOTOS_HEADER = "📸 Fotos da semana"
+
+_JPEG_SOI = b"\xff\xd8\xff"  # JPEG SOI + first marker
+_JPEG_SOS = b"\xff\xda"      # start of scan (real image data)
+_JPEG_EOI = b"\xff\xd9"      # JPEG EOI trailer
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_IHDR = b"IHDR"
+_PNG_IEND = b"IEND\xaeB`\x82"
 
 
 def first_sentence(text: str | None) -> str:
@@ -104,6 +149,322 @@ def build_message(
     return text[:limit]
 
 
+def weekly_photos_enabled() -> bool:
+    """``CN_WEEKLY_PHOTOS`` defaults to on; ``0``/``false`` disable it."""
+    return os.environ.get(PHOTOS_ENV, "").strip().lower() not in {"0", "false"}
+
+
+def _stored_selection_ids(conn, period: str) -> list[int] | None:
+    """The ordered article ids persisted with the sent weekly text recap.
+
+    ``None`` when the recap has not been sent (or is a legacy row written
+    before the column existed), so the caller keeps its fresh selection.
+    """
+    row = conn.execute(
+        "SELECT selection FROM posts "
+        "WHERE kind = 'weekly' AND period = ? AND status = 'sent'",
+        (period,),
+    ).fetchone()
+    if row is None or row["selection"] is None:
+        return None
+    try:
+        ids = json.loads(row["selection"])
+    except (TypeError, ValueError):
+        return None  # a corrupt selection falls back to a fresh select
+    if not isinstance(ids, list) or not all(
+        isinstance(value, int) and not isinstance(value, bool) for value in ids
+    ):
+        return None
+    return ids
+
+
+def _hydrate_selection(conn, ids: list[int]) -> list[dict[str, Any]]:
+    """Load the selected articles by id, keeping the stored order.
+
+    Ids that no longer resolve (purged rows) are dropped: the survivors
+    keep their stored order and are never re-ranked against a database
+    that drifted since the text recap went out.
+    """
+    if not ids:
+        return []
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT a.*, s.name AS source_name, s.rank AS source_rank
+        FROM articles a
+        JOIN sources s ON s.id = a.source_id
+        WHERE a.id IN ({placeholders})
+        """,
+        ids,
+    ).fetchall()
+    by_id = {row["id"]: dict(row) for row in rows}
+    return [by_id[value] for value in ids if value in by_id]
+
+
+def _save_selection(conn, post_id: int, items: list[dict[str, Any]]) -> None:
+    """Persist the sent recap's item order for the media retries."""
+    conn.execute(
+        "UPDATE posts SET selection = ? WHERE id = ?",
+        (json.dumps([item["id"] for item in items]), post_id),
+    )
+    conn.commit()
+
+
+def _download_photo(url: str) -> bytes | None:
+    """Fetch one image; any failure returns ``None`` (never raises).
+
+    The body is streamed and aborted as soon as the accumulated size passes
+    ``PHOTO_MAX_BYTES``, so an oversized image is never buffered whole.
+    """
+    try:
+        chunks: list[bytes] = []
+        received = 0
+        with httpx.stream(
+            "GET", url, timeout=PHOTO_DOWNLOAD_TIMEOUT, follow_redirects=True
+        ) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():
+                received += len(chunk)
+                if received > PHOTO_MAX_BYTES:
+                    print(
+                        f"warning: photo over {PHOTO_MAX_BYTES} bytes "
+                        f"({url}); aborted download",
+                        file=sys.stderr,
+                    )
+                    return None
+                chunks.append(chunk)
+        return b"".join(chunks)
+    except Exception as exc:
+        print(f"warning: photo download failed ({url}): {exc}", file=sys.stderr)
+        return None
+
+
+def _usable_photo(data: bytes | None) -> str | None:
+    """Return ``"jpeg"``/``"png"`` when ``data`` is a usable photo.
+
+    Usable means downloaded, within the size limit and a structurally
+    plausible JPEG or PNG.  Pillow is not a project dependency, so
+    "decodes" is enforced by signature and frame sniffing (SOI/SOS/EOI
+    markers for JPEG, signature/IHDR/IEND for PNG) rather than a full
+    decode; anything else (GIF, WebP, SVG, truncated junk) is rejected.
+    """
+    if not data or len(data) > PHOTO_MAX_BYTES:
+        return None
+    if data.startswith(_JPEG_SOI) and data.endswith(_JPEG_EOI) and _JPEG_SOS in data:
+        # JPEG dimensions need an SOF-marker walk; deferred to phase 2.
+        return "jpeg"
+    if data.startswith(_PNG_SIG) and data[12:16] == _PNG_IHDR and data.endswith(_PNG_IEND):
+        if len(data) < 24:
+            return None
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        if not width or not height:
+            return None
+        if width + height > PHOTO_MAX_DIMENSION_SUM:
+            return None
+        if max(width, height) / min(width, height) > PHOTO_MAX_ASPECT_RATIO:
+            return None
+        return "png"
+    return None
+
+
+def _collect_photos(items: list[dict[str, Any]]) -> list[tuple[bytes, str, str]]:
+    """Download and validate each item's first image, in ranking order.
+
+    Captions use ``N · Título — Fonte`` where ``N`` is the item's number in
+    the text recap's numbered list; the first collected photo additionally
+    carries the album header line.
+    """
+    photos: list[tuple[bytes, str, str]] = []
+    for index, item in enumerate(items, start=1):
+        try:
+            urls = json.loads(item["images"]) if item.get("images") else []
+        except (TypeError, ValueError):
+            urls = []
+        urls = [
+            url
+            for url in urls
+            if isinstance(url, str) and url.startswith(("http://", "https://"))
+        ]
+        if not urls:
+            continue
+        data = _download_photo(urls[0])
+        kind = _usable_photo(data)
+        if kind is None:
+            continue
+        title = item.get("title_pt") or item.get("title") or "(sem título)"
+        source = item.get("source_name") or ""
+        caption = f"{index} · {title} — {source}" if source else f"{index} · {title}"
+        extension = "jpg" if kind == "jpeg" else kind
+        photos.append((data, f"weekly-{index}.{extension}", caption))
+    photos = photos[:PHOTO_ALBUM_LIMIT]  # sendMediaGroup max is 10
+    if photos:
+        data, filename, caption = photos[0]
+        photos[0] = (data, filename, f"{WEEKLY_PHOTOS_HEADER}\n{caption}")
+    return photos
+
+
+def _photo_upload_failed_definitely(exc: Exception) -> bool:
+    """Decide whether a failed photo upload is safe to retry.
+
+    Retry only when the upload certainly did not reach Telegram: a definite
+    API rejection (``TelegramError`` carrying ``status_code``) or a
+    connect-phase failure (the request never landed).  A read timeout or
+    dropped connection *after* the body was sent may mean the album is
+    already live, and re-uploading would duplicate it, so those cases must
+    not mark the claim ``failed``.  Anything that is not a
+    ``TelegramError`` is a bug in this code, not transport ambiguity, and
+    keeps the ``failed`` path.
+    """
+    if not isinstance(exc, telegram.TelegramError):
+        return True
+    if exc.status_code is not None:
+        return True
+    return isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
+def send_weekly_photos(
+    conn,
+    chat_id: str,
+    period: str,
+    items: list[dict[str, Any]],
+    now: datetime,
+) -> None:
+    """Send the week's photo album after the text recap (best effort).
+
+    Never raises and never affects the exit code: any failure only warns on
+    stderr.  A failure that definitely did not reach Telegram marks the
+    ``weekly_photos`` claim ``failed`` so a same-week rerun retries it
+    (``claim_post`` reuses failed rows); an ambiguous transport outcome
+    closes the claim as ``sent`` because the album may already be live and
+    a rerun would duplicate it.
+    """
+    if not weekly_photos_enabled():
+        return
+    text_row = conn.execute(
+        "SELECT status, sent_at FROM posts WHERE kind = 'weekly' AND period = ?",
+        (period,),
+    ).fetchone()
+    if text_row is None or text_row["status"] != "sent":
+        return  # photos only follow a completed text send
+    sent_at = parse_iso(text_row["sent_at"])
+    if sent_at is None or now - sent_at > WEEKLY_PHOTOS_STALENESS:
+        print(
+            f"warning: weekly {period} photos skipped: text recap is stale "
+            f"(sent_at={text_row['sent_at']})",
+            file=sys.stderr,
+        )
+        return
+
+    photo_post_id = claim_post(conn, "weekly_photos", period, chat_id)
+    if photo_post_id is None:
+        return  # already sent, or another run is sending
+
+    try:
+        photos = _collect_photos(items)
+        if len(photos) >= 2:
+            message_id = ",".join(telegram.send_media_group(chat_id, photos))
+            print(f"weekly {period}: sent {len(photos)} photo(s) as an album")
+        elif len(photos) == 1:
+            data, filename, caption = photos[0]
+            message_id = telegram.send_photo(
+                chat_id, data, filename, caption=caption
+            )
+            print(f"weekly {period}: sent 1 photo")
+        else:
+            # Nothing usable is a valid outcome for the week, not an error:
+            # the claim is closed so reruns do not re-download dead URLs.
+            message_id = None
+            print(
+                f"warning: weekly {period} photos skipped: no usable photos",
+                file=sys.stderr,
+            )
+        finish_post(conn, photo_post_id, "sent", message_id, sent_at=iso_utc(now))
+    except Exception as exc:
+        if _photo_upload_failed_definitely(exc):
+            finish_post(conn, photo_post_id, "failed")
+        else:
+            # Outcome unknown (e.g. read timeout after the body was sent):
+            # close the claim so no rerun re-uploads a maybe-live album.
+            finish_post(
+                conn, photo_post_id, "sent", None, sent_at=iso_utc(now)
+            )
+        print(f"warning: weekly {period} photos failed: {exc}", file=sys.stderr)
+
+
+def send_weekly_podcast(
+    conn,
+    chat_id: str,
+    period: str,
+    items: list[dict[str, Any]],
+    now: datetime,
+) -> None:
+    """Send the week's podcast voice note after the text recap (best effort).
+
+    Mirrors :func:`send_weekly_photos`: never raises and never affects the
+    exit code.  The voice upload goes out with transport retries disabled,
+    so a definite API rejection/connect failure marks the ``weekly_audio``
+    claim ``failed`` (a same-week rerun retries it) while an ambiguous
+    transport outcome closes the claim as ``sent`` -- a maybe-live voice
+    note must never be re-uploaded.
+    """
+    if not podcast.podcast_enabled():
+        return
+    if len(items) < podcast.MIN_PODCAST_ITEMS:
+        print(
+            f"warning: weekly {period} podcast skipped: fewer than "
+            f"{podcast.MIN_PODCAST_ITEMS} items",
+            file=sys.stderr,
+        )
+        return
+    text_row = conn.execute(
+        "SELECT status, sent_at FROM posts WHERE kind = 'weekly' AND period = ?",
+        (period,),
+    ).fetchone()
+    if text_row is None or text_row["status"] != "sent":
+        return  # the podcast only follows a completed text send
+    sent_at = parse_iso(text_row["sent_at"])
+    if sent_at is None or now - sent_at > WEEKLY_AUDIO_STALENESS:
+        print(
+            f"warning: weekly {period} podcast skipped: text recap is stale "
+            f"(sent_at={text_row['sent_at']})",
+            file=sys.stderr,
+        )
+        return
+
+    audio_post_id = claim_post(conn, "weekly_audio", period, chat_id)
+    if audio_post_id is None:
+        return  # already sent, or another run is sending
+
+    try:
+        path = podcast.synthesize_podcast(items, period, podcast.AUDIO_DIR)
+        if path is None:
+            # Nothing was synthesized (lock timeout, budget skip, TTS down):
+            # nothing was sent, so a rerun may safely retry.
+            print(
+                f"warning: weekly {period} podcast skipped: "
+                "synthesis produced no audio",
+                file=sys.stderr,
+            )
+            finish_post(conn, audio_post_id, "failed")
+            return
+        # retry=False: a replayed multi-minute upload could double-post the
+        # whole voice note; the claim semantics handle the retry instead.
+        message_id = telegram.send_voice(chat_id, path, retry=False)
+        finish_post(conn, audio_post_id, "sent", message_id, sent_at=iso_utc(now))
+        print(f"weekly {period}: sent podcast voice note")
+    except Exception as exc:
+        if _photo_upload_failed_definitely(exc):
+            finish_post(conn, audio_post_id, "failed")
+        else:
+            # Outcome unknown (e.g. read timeout after the body was sent):
+            # close the claim so no rerun re-uploads a maybe-live note.
+            finish_post(
+                conn, audio_post_id, "sent", None, sent_at=iso_utc(now)
+            )
+        print(f"warning: weekly {period} podcast failed: {exc}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Post the weekly recap.")
     parser.add_argument(
@@ -129,7 +490,15 @@ def main(argv: list[str] | None = None) -> int:
             print(build_message(items, start_local, end_local))
             return 0
 
-        if not items:
+        # A rerun after the text recap was sent must reuse the selection the
+        # recap numbered: the database may have drifted (new processed items,
+        # the window edge moved) and a fresh ranking would attach photos and
+        # podcast items that no longer match the live message.  Legacy rows
+        # without a stored selection keep the fresh select.
+        stored_ids = _stored_selection_ids(conn, period)
+        if stored_ids is not None:
+            items = _hydrate_selection(conn, stored_ids)
+        elif not items:
             print("weekly: nothing to send")
             return 0
 
@@ -140,7 +509,12 @@ def main(argv: list[str] | None = None) -> int:
 
         post_id = claim_post(conn, "weekly", period, chat_id)
         if post_id is None:
-            # Another run already claimed this ISO week: silent no-op.
+            # Another run already claimed this ISO week.  The text may have
+            # been sent by it (or is still in flight): photos and the podcast
+            # get their turn only when the text row is actually `sent` and
+            # not stale.
+            send_weekly_photos(conn, chat_id, period, items, now)
+            send_weekly_podcast(conn, chat_id, period, items, now)
             return 0
 
         try:
@@ -155,7 +529,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         finish_post(conn, post_id, "sent", message_id, sent_at=iso_utc(now))
+        _save_selection(conn, post_id, items)
         print(f"weekly {period}: sent {len(items)} item(s) to {chat_id}")
+        send_weekly_photos(conn, chat_id, period, items, now)
+        send_weekly_podcast(conn, chat_id, period, items, now)
         return 0
     finally:
         conn.close()

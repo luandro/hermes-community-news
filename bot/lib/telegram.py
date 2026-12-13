@@ -1,7 +1,8 @@
-"""Telegram Bot API helpers (messages plus audio/voice uploads)."""
+"""Telegram Bot API helpers (messages, photos and audio/voice uploads)."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import pathlib
@@ -18,6 +19,7 @@ for _name in ("httpx", "httpcore"):
 log = logging.getLogger("telegram")
 
 TELEGRAM_LIMIT = 4096
+PHOTO_CAPTION_LIMIT = 1024
 API_BASE = "https://api.telegram.org/bot{token}/{method}"
 # Backwards-compatible alias for the old module-level constant.
 API_URL = API_BASE.format(token="{token}", method="sendMessage")
@@ -60,8 +62,16 @@ def _post(
     client: httpx.Client | None = None,
     files: dict | None = None,
     timeout: float = 30.0,
+    retry: bool = True,
 ) -> dict:
-    """POST one Bot API method and return the decoded JSON body."""
+    """POST one Bot API method and return the decoded JSON body.
+
+    ``retry=False`` disables the transport-level replay.  Photo, album and
+    weekly-podcast callers opt out: a replayed upload of theirs is not
+    idempotent and can double-post the whole thing.  A single
+    ``TransportError`` then surfaces wrapped as ``TelegramError`` exactly
+    like an exhausted retry sequence.
+    """
     bot_token = _token_or_env(token)
     url = API_BASE.format(token=bot_token, method=method)
     request_kwargs = {"timeout": timeout}
@@ -82,8 +92,9 @@ def _post(
     # ok:false can be transient, but they are deliberately not retried,
     # keeping caller-visible failure semantics: fail fast without
     # consuming the retry budget or sleeping.
+    attempts = TELEGRAM_SEND_RETRIES if retry else 1
     last_transport_error: Exception | None = None
-    for attempt in range(1, TELEGRAM_SEND_RETRIES + 1):
+    for attempt in range(1, attempts + 1):
         try:
             if client is not None:
                 response = client.post(url, **request_kwargs)
@@ -94,14 +105,14 @@ def _post(
             raise
         except httpx.TransportError as exc:
             last_transport_error = exc
-            if attempt < TELEGRAM_SEND_RETRIES:
+            if attempt < attempts:
                 delay = TELEGRAM_RETRY_DELAYS[
                     min(attempt - 1, len(TELEGRAM_RETRY_DELAYS) - 1)
                 ]
                 log.warning(
                     "telegram transport error, retry %d/%d: %s",
                     attempt,
-                    TELEGRAM_SEND_RETRIES,
+                    attempts,
                     exc,
                 )
                 _sleep(delay)
@@ -183,7 +194,16 @@ def _send_media(
     token: str | None = None,
     client: httpx.Client | None = None,
     timeout: float = 120.0,
+    retry: bool = True,
 ) -> str:
+    """Upload one audio/voice file (multipart).
+
+    Transport retries stay ON by default: a daily summary or DM voice note
+    is a small, cheap upload where a blip must not lose the note, and a rare
+    duplicate beats none.  ``retry=False`` is the opt-out for the weekly
+    podcast: a replayed multi-minute upload double-posting the whole note
+    is worse than one lost send that the claim logic retries next run.
+    """
     file_path = pathlib.Path(path)
     if not file_path.exists():
         raise TelegramError(f"audio file not found: {file_path}")
@@ -198,6 +218,7 @@ def _send_media(
             client=client,
             files={field: (file_path.name, handle, "audio/ogg")},
             timeout=timeout,
+            retry=retry,
         )
     return str((body.get("result") or {}).get("message_id", ""))
 
@@ -210,11 +231,12 @@ def send_audio(
     token: str | None = None,
     client: httpx.Client | None = None,
     timeout: float = 120.0,
+    retry: bool = True,
 ) -> str:
     """Upload a full audio file with ``sendAudio``."""
     return _send_media(
         "sendAudio", "audio", chat_id, path, caption=caption,
-        token=token, client=client, timeout=timeout,
+        token=token, client=client, timeout=timeout, retry=retry,
     )
 
 
@@ -226,12 +248,95 @@ def send_voice(
     token: str | None = None,
     client: httpx.Client | None = None,
     timeout: float = 120.0,
+    retry: bool = True,
 ) -> str:
     """Upload a voice note with ``sendVoice``."""
     return _send_media(
         "sendVoice", "voice", chat_id, path, caption=caption,
-        token=token, client=client, timeout=timeout,
+        token=token, client=client, timeout=timeout, retry=retry,
     )
+
+
+def _truncate_caption(caption: str) -> str:
+    """Fit a media caption inside Telegram's 1024-character limit."""
+    if len(caption) <= PHOTO_CAPTION_LIMIT:
+        return caption
+    return caption[: PHOTO_CAPTION_LIMIT - 1].rstrip() + "…"
+
+
+def _image_mime(filename: str) -> str:
+    suffix = pathlib.PurePosixPath(filename).suffix.lower()
+    return "image/png" if suffix == ".png" else "image/jpeg"
+
+
+def send_photo(
+    chat_id: str | int,
+    data: bytes,
+    filename: str,
+    *,
+    caption: str | None = None,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 120.0,
+) -> str:
+    """Upload one in-memory photo with ``sendPhoto``.
+
+    Transport retries are disabled: a replayed multipart upload can
+    double-post the photo.  Returns the sent message id (as a string).
+    """
+    payload: dict = {"chat_id": chat_id}
+    if caption:
+        payload["caption"] = _truncate_caption(caption)
+    body = _post(
+        "sendPhoto",
+        payload,
+        token=token,
+        client=client,
+        files={"photo": (filename, data, _image_mime(filename))},
+        timeout=timeout,
+        retry=False,
+    )
+    return str((body.get("result") or {}).get("message_id", ""))
+
+
+def send_media_group(
+    chat_id: str | int,
+    photos: list[tuple[bytes, str, str | None]],
+    *,
+    token: str | None = None,
+    client: httpx.Client | None = None,
+    timeout: float = 120.0,
+) -> list[str]:
+    """Upload a photo album with ``sendMediaGroup``.
+
+    ``photos`` is a list of ``(data, filename, caption)`` tuples in album
+    order; captions are truncated to 1024 characters.  Transport retries
+    are disabled: a replayed upload can double-post the whole album.
+    Returns the sent message ids, one per photo.
+    """
+    if not photos:
+        return []
+    media: list[dict] = []
+    files: dict = {}
+    for index, (data, filename, caption) in enumerate(photos):
+        attach = f"photo{index}"
+        entry: dict = {"type": "photo", "media": f"attach://{attach}"}
+        if caption:
+            entry["caption"] = _truncate_caption(caption)
+        media.append(entry)
+        files[attach] = (filename, data, _image_mime(filename))
+    body = _post(
+        "sendMediaGroup",
+        {"chat_id": chat_id, "media": json.dumps(media)},
+        token=token,
+        client=client,
+        files=files,
+        timeout=timeout,
+        retry=False,
+    )
+    return [
+        str(entry.get("message_id", "")) for entry in body.get("result") or []
+    ]
 
 
 def get_updates(

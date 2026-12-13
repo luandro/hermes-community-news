@@ -5,12 +5,16 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import pathlib
 import tempfile
+import time
 from datetime import datetime, timezone
 
 from .util import runtime_root
+
+log = logging.getLogger("state")
 
 DEFAULT_STATE_DIR = runtime_root() / "state"
 OFFSET_FILE = "reactions_offset"
@@ -37,6 +41,62 @@ def _locked(path: pathlib.Path):
     with open(f"{path}.lock", "a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+# --- synthesis lock (moved here from accessibility; shared by the podcast) ---
+
+MAX_LOCK_WAIT_SECONDS = 120
+LOCK_RETRY_DELAY = 0.5
+
+
+@contextlib.contextmanager
+def synthesis_lock(
+    lock_wait: int | None = None,
+    *,
+    max_wait: int | None = None,
+    retry_delay: float | None = None,
+):
+    """Serialise TTS writes: chunked synthesis uses shared temp filenames.
+
+    Yields ``True`` when the exclusive lock was acquired.  While another
+    process holds it, acquisition is retried every ``retry_delay`` seconds
+    (default ``LOCK_RETRY_DELAY``) for up to ``lock_wait`` seconds (``0``
+    means a single non-blocking attempt; the default wait is ``max_wait``
+    or ``MAX_LOCK_WAIT_SECONDS``); on timeout this yields ``False`` so the
+    caller skips the audio for this run instead of blocking (the daily post
+    calls inline and must not starve).
+    """
+    wait_limit = (
+        lock_wait
+        if lock_wait is not None
+        else (max_wait if max_wait is not None else MAX_LOCK_WAIT_SECONDS)
+    )
+    delay = LOCK_RETRY_DELAY if retry_delay is None else retry_delay
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / ".accessibility.lock"
+    acquired = False
+    with lock_path.open("w") as handle:
+        deadline = time.monotonic() + wait_limit
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    log.warning(
+                        "synthesis lock still held after %ds; skipping audio "
+                        "this run",
+                        wait_limit,
+                    )
+                    break
+                time.sleep(delay)
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _atomic_write(path: pathlib.Path, text: str) -> None:
