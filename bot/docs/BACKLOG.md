@@ -69,3 +69,32 @@ same for `audio_summary` (with a test: pre-existing `audio_summary` survives
 a lock-timeout pass). Optionally also word the changelog/telemetry to say
 "no failure is counted; audio_attempts unchanged" rather than "nothing
 recorded".
+
+---
+
+## ISSUE-3 (open, priority:low): weekly photos — two phase-2 edge cases
+
+Filed 2026-12-12, from the Opus confirming review of weekly-v2 phase 1.
+
+1. Non-JSON upload error bodies (e.g. a proxy's 502 HTML) carry no
+   `status_code`, so the weekly_photos claim closes as `sent` and is never
+   retried. Cautious by design (avoids duplicate albums); acceptable loss.
+2. If `finish_post` raises after a successful album upload, the except block
+   marks the claim `failed` and a rerun could post the album twice. Only
+   reachable with a broken database. Fix sketch: mark-before-send ordering
+   or a post-upload crash marker.
+
+Also deferred to phase 2: JPEG dimension check (SOF walk).
+
+- (weekly podcast, filed 2026-12-12 from Opus phase-2b confirm): run-on
+  text without sentence punctuation (only ';' or newlines) is treated as
+  one sentence; if it exceeds the phoneme budget it falls back to
+  edge-tts for that turn. Split on ';'/'\n' as well. Optional.
+
+- (weekly podcast, filed 2026-12-12 from Opus dist review): Canora model
+  files, espeak-ng extraction and the torch install live under bot/data
+  and bot/.venv. AGENTS.md says bot/ is replaced whole on profile update,
+  so after an update the podcast silently degrades to edge-tts until
+  scripts/setup_canora.sh is re-run. Fix: move runtime dirs under
+  runtime_root() in dev (model dir env override already exists), then
+  re-stage. Not blocking v1.2.0.

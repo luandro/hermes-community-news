@@ -8,6 +8,11 @@ import time
 
 from bin import accessibility
 from lib import accessibility as core
+from lib import podcast
+
+
+def _podcast_llm_down(messages, schema):
+    raise RuntimeError("llm down")
 
 PT_TITLE = "Notícia sobre a floresta"
 PT_BODY = (
@@ -569,7 +574,7 @@ def test_process_article_holds_accessibility_lock(
     calls, translate, simplify, caption, synthesize = _fake_pipeline()
     locks = []
 
-    monkeypatch.setattr(core.fcntl, "flock", lambda handle, mode: locks.append((handle.name, mode)))
+    monkeypatch.setattr(fcntl, "flock", lambda handle, mode: locks.append((handle.name, mode)))
 
     core.process_article(
         conn, article,
@@ -581,7 +586,7 @@ def test_process_article_holds_accessibility_lock(
     assert locks[0][0].endswith(".accessibility.lock")
     # Bounded acquisition (ISSUE-1): exclusive + non-blocking, retried in a
     # loop, so the very first flock call carries both flags.
-    assert locks[0][1] == core.fcntl.LOCK_EX | core.fcntl.LOCK_NB
+    assert locks[0][1] == fcntl.LOCK_EX | fcntl.LOCK_NB
 
 
 def test_candidates_skip_articles_at_max_audio_attempts(
@@ -851,3 +856,85 @@ def test_process_article_lock_wait_overrides_module_default(
     )
 
     assert seen == [0]
+
+
+def test_podcast_and_accessibility_serialize_on_the_same_lock_file(
+    conn, add_source, add_article, monkeypatch, tmp_path
+):
+    """The weekly podcast and the accessibility stage share one lock.
+
+    With ``<state dir>/.accessibility.lock`` held through a real second file
+    descriptor (no ``_synthesis_lock`` swap-out; only the wait is bounded),
+    both code paths skip their TTS work; the article pass refunds its
+    attempt.  If either consumer ever moved to a different lock file, their
+    TTS writes would race on the shared temp filenames.
+    """
+    monkeypatch.setenv("ZAI_API_KEY", "test-key")
+    monkeypatch.setattr(core.state, "MAX_LOCK_WAIT_SECONDS", 0)
+    monkeypatch.setattr(core.state, "LOCK_RETRY_DELAY", 0)
+    source = add_source(name="Fonte")
+    article = add_article(
+        source,
+        "Notícia",
+        stage="shortlisted",
+        body=PT_BODY,
+        body_lang="pt",
+        summary_pt="Resumo existente.",
+    )
+
+    turn_calls = []
+
+    def no_turns(speaker, text, path):
+        turn_calls.append((speaker, text))
+        return None
+
+    monkeypatch.setattr(core.tts, "_synthesize_turn", no_turns)
+    audio_synth = []
+    items = [
+        {
+            "id": 1,
+            "title_pt": "Título",
+            "summary_pt": "Resumo da notícia para o roteiro.",
+            "source_name": "Fonte",
+        }
+    ]
+
+    state_dir = core.state.state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    blocker = (state_dir / ".accessibility.lock").open("w")
+    try:
+        fcntl.flock(blocker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Podcast path: real lock, really contended -> skip, no TTS at all.
+        assert (
+            podcast.synthesize_podcast(
+                items, "2026-W50", tmp_path / "audio", llm_chat=_podcast_llm_down
+            )
+            is None
+        )
+        assert turn_calls == []
+
+        # Accessibility path: same lock file -> audio skipped, no charge.
+        result = core.process_article(
+            conn,
+            article,
+            translate=lambda text, target="pt-BR": text,
+            simplify=lambda text: "Resumo simples.",
+            caption=lambda row: None,
+            synthesize=lambda text, out_path: audio_synth.append(str(out_path))
+            or str(out_path),
+            audio_dir=tmp_path / "audio",
+            lock_wait=0,
+        )
+    finally:
+        fcntl.flock(blocker, fcntl.LOCK_UN)
+        blocker.close()
+
+    assert result["lock_skipped"] is True
+    assert audio_synth == []  # no article audio while the podcast held contention
+    row = conn.execute(
+        "SELECT audio_summary, access_attempts FROM articles WHERE id = ?",
+        (article,),
+    ).fetchone()
+    assert row["audio_summary"] is None
+    assert row["access_attempts"] == 0  # the skipped pass refunded its attempt

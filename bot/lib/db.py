@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS posts (
     message_id TEXT,
     status     TEXT,                 -- sending | sent | failed
     sent_at    TEXT,
+    selection  TEXT,                 -- JSON array of article ids (weekly recap)
     UNIQUE (kind, period)
 );
 
@@ -249,6 +250,9 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sources ADD COLUMN user_agent TEXT")
     if "active" not in source_columns:
         conn.execute("ALTER TABLE sources ADD COLUMN active INT DEFAULT 1")
+    posts_columns = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
+    if "selection" not in posts_columns:
+        conn.execute("ALTER TABLE posts ADD COLUMN selection TEXT")
     _migrate_reactions(conn)
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_articles_message_id "
