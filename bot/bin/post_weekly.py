@@ -30,6 +30,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import pathlib
@@ -97,6 +98,124 @@ def _meta(item: dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+def build_recap(
+    items: list[dict[str, Any]],
+    start: datetime,
+    end: datetime,
+    *,
+    limit: int = telegram.TELEGRAM_LIMIT,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Render the weekly message and report which items survived the budget.
+
+    The message is Telegram HTML: each item's title links to the article
+    URL (http(s) only; anything else falls back to the plain title).
+    Titles, summaries and meta lines are escaped with ``html.escape`` so a
+    stray ``<``, ``&`` or ``"`` in article data can never break the parse.
+
+    Telegram's ``limit`` applies to the RENDERED text (after entity
+    parsing), but the budget here measures the UNLINKED SERIALIZED
+    length: html.escape inflation (``&quot;``, ``&#x27;``, ``&amp;``)
+    makes every serialized form at least as long as what the channel
+    shows, and the unlinked variant (plain titles, no URLs, no anchor
+    markup) is the smallest one -- fitting it satisfies both constraints
+    at once, and long article URLs still cannot drive trimming.  Titles
+    and source/theme lines are kept; summaries are shortened, then
+    dropped, and only as a last resort are trailing items removed.
+
+    After trimming, the linked recap is preferred whenever its
+    serialized HTML also fits ``limit`` (a hard backstop, so
+    ``telegram.chunk_text`` only guards and never fires for the weekly);
+    otherwise the message ships with plain, unlinked titles -- dropping
+    the URLs beats dropping items.  When even a single unlinked item
+    overflows, the final raw slice can only cut that one item, so the
+    retained list stays aligned with the numbered entries the channel
+    sees.
+
+    Returns ``(text, retained_items)`` -- the retained list is what the
+    recap actually numbered, so callers can persist it and hand it to the
+    media steps instead of the untrimmed selection.
+    """
+    items = list(items)
+    summaries = [first_sentence(item.get("summary_pt")) for item in items]
+    header = f"📰 Resumo da semana ({start:%d/%m}–{end:%d/%m})"
+
+    def render(linked: bool = True) -> str:
+        blocks = [header]
+        for index, item in enumerate(items, start=1):
+            title = html.escape(
+                str(item.get("title_pt") or item.get("title") or "(sem título)"),
+                quote=True,
+            )
+            url = item.get("url")
+            if (
+                linked
+                and isinstance(url, str)
+                and url.startswith(("http://", "https://"))
+            ):
+                title = f'<a href="{html.escape(url, quote=True)}">{title}</a>'
+            lines = [f"{index}. {title}"]
+            summary = summaries[index - 1]
+            if summary:
+                lines.append(html.escape(summary, quote=True))
+            meta = _meta(item)
+            if meta:
+                lines.append(html.escape(meta, quote=True))
+            blocks.append("\n".join(lines))
+        return "\n\n".join(blocks)
+
+    def fits() -> bool:
+        # Budget against the UNLINKED serialized length: html.escape
+        # inflation makes it always >= the rendered length Telegram
+        # counts, and it is the smallest serialized variant (no URLs, no
+        # anchor markup) -- fitting it satisfies every constraint the
+        # final text can be held to.
+        #
+        # UTF-16 edge (documented, not fixed): len() counts code points
+        # while Telegram counts UTF-16 code units, so astral-plane emoji
+        # (header 📰, or emoji inside titles/summaries) count 1+ units
+        # MORE than len() -- a shortfall escape inflation usually covers.
+        # (Deferred with the rendered-length chunking question, dist
+        # issue #7).
+        return len(render(linked=False)) <= limit
+
+    while not fits() and any(summaries):
+        longest = max(
+            (index for index, summary in enumerate(summaries) if summary),
+            key=lambda index: len(summaries[index]),
+        )
+        summary = summaries[longest]
+        if len(summary) > 41:
+            summaries[longest] = summary[: max(40, len(summary) // 2)].rstrip() + "…"
+        else:
+            # Also the fallthrough for a 41-character summary, whose
+            # re-trim reproduces itself: dropping it is the only way the
+            # loop keeps making progress toward fitting the limit.
+            summaries[longest] = ""
+
+    # Extreme fallback: drop items from the end until the message fits.
+    while not fits() and len(items) > 1:
+        items.pop()
+        summaries.pop()
+
+    # Prefer the linked recap whenever its serialized HTML fits (the
+    # loops only guaranteed the unlinked form does); otherwise ship
+    # plain escaped titles -- no anchors for the raw slice to cut open,
+    # no URLs inflating the wire length.
+    linked = render()
+    text = linked if len(linked) <= limit else render(linked=False)
+
+    if len(text) > limit:
+        text = text[:limit]
+        # A raw slice could still end inside an HTML entity (Telegram
+        # would reject the message): shed the dangling fragment.
+        ampersand = text.rfind("&")
+        if ampersand != -1 and ";" not in text[ampersand:]:
+            text = text[:ampersand]
+        if text.rfind("<") > text.rfind(">"):
+            text = text[: text.rfind("<")]
+    return text, items
+
+
 def build_message(
     items: list[dict[str, Any]],
     start: datetime,
@@ -104,49 +223,13 @@ def build_message(
     *,
     limit: int = telegram.TELEGRAM_LIMIT,
 ) -> str:
-    """Render the single weekly message, trimming summaries to fit ``limit``.
+    """Render the single weekly message (see :func:`build_recap`).
 
-    Titles and source/theme lines are kept; summaries are shortened, then
-    dropped, and only as a last resort are trailing items removed.
+    Kept for callers that only need the text (dry-run, tests); the
+    posting flow uses :func:`build_recap` so media follow the retained
+    items.
     """
-    items = list(items)
-    summaries = [first_sentence(item.get("summary_pt")) for item in items]
-    header = f"📰 Resumo da semana ({start:%d/%m}–{end:%d/%m})"
-
-    def render() -> str:
-        blocks = [header]
-        for index, item in enumerate(items, start=1):
-            title = item.get("title_pt") or item.get("title") or "(sem título)"
-            lines = [f"{index}. {title}"]
-            summary = summaries[index - 1]
-            if summary:
-                lines.append(summary)
-            meta = _meta(item)
-            if meta:
-                lines.append(meta)
-            blocks.append("\n".join(lines))
-        return "\n\n".join(blocks)
-
-    text = render()
-    while len(text) > limit and any(summaries):
-        longest = max(
-            (index for index, summary in enumerate(summaries) if summary),
-            key=lambda index: len(summaries[index]),
-        )
-        summary = summaries[longest]
-        if len(summary) > 40:
-            summaries[longest] = summary[: max(40, len(summary) // 2)].rstrip() + "…"
-        else:
-            summaries[longest] = ""
-        text = render()
-
-    # Extreme fallback: drop items from the end until the message fits.
-    while len(text) > limit and len(items) > 1:
-        items.pop()
-        summaries.pop()
-        text = render()
-
-    return text[:limit]
+    return build_recap(items, start, end, limit=limit)[0]
 
 
 def weekly_photos_enabled() -> bool:
@@ -518,9 +601,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         try:
-            message_id = telegram.send_message(
-                chat_id, build_message(items, start_local, end_local)
-            )
+            text, retained = build_recap(items, start_local, end_local)
+            message_id = telegram.send_message(chat_id, text, parse_mode="HTML")
         except Exception as exc:
             # Remove the claim so a later run (or a manual retry) can send.
             conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
@@ -529,10 +611,16 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         finish_post(conn, post_id, "sent", message_id, sent_at=iso_utc(now))
-        _save_selection(conn, post_id, items)
-        print(f"weekly {period}: sent {len(items)} item(s) to {chat_id}")
-        send_weekly_photos(conn, chat_id, period, items, now)
-        send_weekly_podcast(conn, chat_id, period, items, now)
+        # Persist and fan out exactly what the recap retained: photos and
+        # the podcast number their output against the live message, so
+        # trimmed-away items must stay out of the selection and the media.
+        _save_selection(conn, post_id, retained)
+        print(
+            f"weekly {period}: sent {len(retained)} of {len(items)} "
+            f"item(s) to {chat_id}"
+        )
+        send_weekly_photos(conn, chat_id, period, retained, now)
+        send_weekly_podcast(conn, chat_id, period, retained, now)
         return 0
     finally:
         conn.close()

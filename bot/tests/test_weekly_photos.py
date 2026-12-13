@@ -160,7 +160,7 @@ def test_weekly_photos_sends_album_with_text_list_numbering(
         ["https://img.test/2a.png"],
     )
 
-    texts, albums, singles, downloads = [], [], [], []
+    texts, albums, singles, downloads, send_modes = [], [], [], [], []
 
     def fake_download(url):
         downloads.append(url)
@@ -169,7 +169,9 @@ def test_weekly_photos_sends_album_with_text_list_numbering(
     monkeypatch.setattr(post_weekly, "_download_photo", fake_download)
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: texts.append(text) or "500",
+        lambda chat_id, text, parse_mode=None: (
+            send_modes.append(parse_mode) or texts.append(text) or "500"
+        ),
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_media_group",
@@ -184,9 +186,11 @@ def test_weekly_photos_sends_album_with_text_list_numbering(
 
     # First image URL of each item, in ranking order.
     assert downloads == ["https://img.test/1a.jpg", "https://img.test/2a.png"]
-    # Numbering matches the text list: "1. PT Primeira" / "2. PT Segunda".
-    assert "1. PT Primeira" in texts[0]
-    assert "2. PT Segunda" in texts[0]
+    # Numbering matches the text list; titles link to the article URL and
+    # the send is HTML (parse_mode), not plain text.
+    assert '1. <a href="https://example.test/article/1">PT Primeira</a>' in texts[0]
+    assert '2. <a href="https://example.test/article/2">PT Segunda</a>' in texts[0]
+    assert send_modes == ["HTML"]
     assert len(albums) == 1 and not singles
     data_1, filename_1, caption_1 = albums[0][0]
     _data_2, _filename_2, caption_2 = albums[0][1]
@@ -225,7 +229,7 @@ def test_weekly_photos_sends_single_when_exactly_one_usable(
 
     monkeypatch.setattr(post_weekly, "_download_photo", fake_download)
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_media_group",
@@ -265,7 +269,7 @@ def test_weekly_photos_skips_when_none_usable(
         post_weekly, "_download_photo", lambda url: GIF_BYTES  # rejected format
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_media_group",
@@ -301,7 +305,7 @@ def test_weekly_photos_failure_marks_claim_failed_and_rerun_succeeds(
     monkeypatch.setattr(post_weekly, "_download_photo", lambda url: JPEG_BYTES)
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: texts.append(text) or "500",
+        lambda chat_id, text, parse_mode=None: texts.append(text) or "500",
     )
 
     def flaky_photo(chat_id, data, filename, caption=None):
@@ -349,7 +353,7 @@ def test_weekly_photos_skipped_when_recap_is_stale(
         lambda url: downloads.append(url) or JPEG_BYTES,
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     assert post_weekly.main([]) == 0
     assert downloads == []
@@ -389,7 +393,7 @@ def test_weekly_photos_env_gate_off_disables_send(
         lambda url: downloads.append(url) or JPEG_BYTES,
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
 
     for value in ("0", "false"):
@@ -421,7 +425,9 @@ def test_weekly_photos_not_attempted_when_text_send_fails(
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: (_ for _ in ()).throw(telegram.TelegramError("boom")),
+        lambda chat_id, text, parse_mode=None: (
+            (_ for _ in ()).throw(telegram.TelegramError("boom"))
+        ),
     )
 
     assert post_weekly.main([]) == 1  # only a text-send failure is exit 1
@@ -464,7 +470,7 @@ def test_weekly_photos_ambiguous_upload_closes_claim_and_rerun_sends_nothing(
     monkeypatch.setattr(post_weekly, "_download_photo", lambda url: JPEG_BYTES)
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: texts.append(text) or "500",
+        lambda chat_id, text, parse_mode=None: texts.append(text) or "500",
     )
     monkeypatch.setattr(post_weekly.telegram, "send_media_group", ambiguous_upload)
 

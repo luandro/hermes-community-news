@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.2.1 (2026-12-12)
+
+Fix: recap titles now link to the original articles (dev `c1c7184`) — the v1.2.0 entry
+below claimed this, but the implementation was missing (found by the
+maintainer reading the shipped edition). Anchored titles (http/https
+only, fully escaped), `parse_mode=HTML` kept across chunked sends,
+tag-safe chunking, and an extreme-fallback slice that can never leave an
+anchor open (an unclosed anchor would make Telegram reject the recap on
+every retry — Opus-caught, fixed before release). 18 new tests; 586
+green; live render verified (10 anchored titles) and previewed to the
+maintainer's DM.
+
+- Recap trimming budgets by RENDERED text (Telegram's 4096 applies after
+  entity parsing), not serialized HTML - long URLs no longer silently drop
+  recap items; posts.selection, photos and podcast get exactly the
+  retained prefix; chunking never splits an HTML character reference; and
+  a 41-char trim-floor summary no longer loops forever when URL inflation
+  keeps the message over limit (dev `c91be09`).
+
 ## v1.2.0 (2026-12-12)
 
 Feature: weekly recap v2 — photo album + two-host podcast (dev `4faacd1`,
@@ -9,7 +28,9 @@ both fix rounds).
 The Friday `Resumo da semana` is now three independent sends, text first:
 
 - **Text with links** (`bot/lib/telegram.py`, `bot/bin/post_weekly.py`):
-  `parse_mode=HTML` headlines link to the article URL.
+  `parse_mode=HTML` headlines link to the article URL. (Not actually
+  shipped in v1.2.0 — the implementation was missing; delivered in
+  v1.2.1, see above.)
 - **Photo album** (`weekly_photos` claim): week's photos downloaded and
   validated locally (JPEG/PNG sniff, streamed 10 MB cap, PNG IHDR
   dimension limits, album cap 10) and sent as a `sendMediaGroup` album

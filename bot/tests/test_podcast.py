@@ -765,7 +765,7 @@ def test_weekly_podcast_sends_voice_after_text(
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: sends.append(("text", text)) or "500",
+        lambda chat_id, text, parse_mode=None: sends.append(("text", text)) or "500",
     )
 
     def fake_voice(chat_id, path, **kwargs):
@@ -801,7 +801,7 @@ def test_weekly_podcast_env_gate_off_disables_send(
         lambda items, period, out_dir: synth_calls.append(1) or str(audio),
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_voice",
@@ -836,7 +836,7 @@ def test_weekly_podcast_min_items_skip(
         lambda items, period, out_dir: synth_calls.append(1) or str(audio),
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_voice",
@@ -869,7 +869,7 @@ def test_weekly_podcast_skipped_when_recap_is_stale(
         lambda items, period, out_dir: synth_calls.append(1) or str(audio),
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_voice",
@@ -920,7 +920,7 @@ def test_weekly_podcast_definite_failure_marks_failed_and_rerun_succeeds(
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: texts.append(text) or "500",
+        lambda chat_id, text, parse_mode=None: texts.append(text) or "500",
     )
     monkeypatch.setattr(post_weekly.telegram, "send_voice", flaky_voice)
 
@@ -958,7 +958,7 @@ def test_weekly_podcast_ambiguous_failure_closes_claim_and_rerun_sends_nothing(
         lambda items, period, out_dir: str(audio),
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
     monkeypatch.setattr(post_weekly.telegram, "send_voice", ambiguous_voice)
 
@@ -982,7 +982,7 @@ def test_weekly_podcast_synthesis_none_marks_failed(
         lambda items, period, out_dir: None,
     )
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
 
     assert post_weekly.main([]) == 0
@@ -1004,7 +1004,7 @@ def test_weekly_podcast_unexpected_error_marks_claim_failed(
 
     monkeypatch.setattr(post_weekly.podcast, "synthesize_podcast", exploding)
     monkeypatch.setattr(
-        post_weekly.telegram, "send_message", lambda chat_id, text: "500"
+        post_weekly.telegram, "send_message", lambda chat_id, text, parse_mode=None: "500"
     )
 
     assert post_weekly.main([]) == 0  # still a warning, never exit 1
@@ -1071,7 +1071,9 @@ def test_weekly_podcast_not_attempted_when_text_send_fails(
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: (_ for _ in ()).throw(telegram.TelegramError("boom")),
+        lambda chat_id, text, parse_mode=None: (
+            (_ for _ in ()).throw(telegram.TelegramError("boom"))
+        ),
     )
 
     assert post_weekly.main([]) == 1  # only a text-send failure is exit 1
