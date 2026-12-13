@@ -97,7 +97,7 @@ def _fake_sends(monkeypatch, tmp_path):
     monkeypatch.setattr(post_weekly, "_download_photo", fake_download)
     monkeypatch.setattr(
         post_weekly.telegram, "send_message",
-        lambda chat_id, text: texts.append(text) or "500",
+        lambda chat_id, text, parse_mode=None: texts.append(text) or "500",
     )
     monkeypatch.setattr(
         post_weekly.telegram, "send_media_group",
@@ -152,6 +152,66 @@ def test_text_send_persists_ordered_ids_on_the_weekly_row(
     assert row["status"] == "sent"
     # Score order (1.0, 0.9, 0.8), i.e. the order the recap numbered them.
     assert json.loads(row["selection"]) == ids
+
+
+# --- retained selection (post-trim) ----------------------------------------
+
+
+def test_trimmed_items_stay_out_of_selection_photos_and_podcast(
+    conn, add_source, add_theme, add_article, add_article_theme, monkeypatch,
+    tmp_path
+):
+    """The recap's budget may drop tail items; media must drop them too.
+
+    ``build_message`` only renders what fits, so the ids persisted to
+    ``posts.selection`` -- and the lists handed to photos and the podcast --
+    must be exactly the RETAINED items, in recap order.  Otherwise captions
+    number items the live recap never showed.
+    """
+    db_file = conn.execute("PRAGMA database_list").fetchone()["file"]
+    monkeypatch.setenv("CN_DB_PATH", db_file)
+    monkeypatch.setenv("CN_CHANNEL_ID", "-100123")
+    monkeypatch.setenv("CN_WEEKLY_PHOTOS", "1")
+    monkeypatch.setenv("CN_WEEKLY_PODCAST", "1")
+    sources = [add_source(name=f"Fonte {i}") for i in range(4)]
+    themes = [add_theme(f"T{i}") for i in range(4)]
+    when = iso_utc(datetime.now(timezone.utc) - timedelta(days=1))
+    # 12 seeded, select_weekly caps at 10: long titles push the rendered
+    # recap past 4096, so the budget must drop tail items from the text.
+    ids = [
+        add_article(
+            sources[index % 4],
+            f"Titulo {index:02d}",
+            stage="processed",
+            score=1.0 - index / 100,
+            first_seen_at=when,
+            title_pt=f"PT item{index:02d} " + "x" * 400,
+            images=[f"https://img.test/i{index:02d}.jpg"],
+        )
+        for index in range(12)
+    ]
+    for index, article_id in enumerate(ids):
+        add_article_theme(article_id, themes[index % 4], 1.0)
+    downloads, albums, texts, voices = _fake_sends(monkeypatch, tmp_path)
+
+    assert post_weekly.main([]) == 0
+
+    selected = ids[:10]  # what select_weekly ranked for this week
+    row = _weekly_row(conn)
+    stored = json.loads(row["selection"])
+    # Persisted ids == retained ids: a ranked prefix, strictly smaller than
+    # the selection because the recap budget dropped tail items.
+    assert stored == selected[: len(stored)]
+    assert len(stored) < len(selected)
+    # Photos and the podcast got exactly the retained items, same order.
+    assert downloads == [
+        f"https://img.test/i{index:02d}.jpg" for index in range(len(stored))
+    ]
+    assert voices == [stored]
+    # The recap text matches: first retained item present, dropped tail absent.
+    assert "PT item00" in texts[0]
+    assert "PT item09" not in texts[0]
+    assert len(texts[0]) <= 4096
 
 
 # --- rerun -----------------------------------------------------------------

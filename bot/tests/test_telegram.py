@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -292,3 +293,67 @@ def test_send_media_group_truncates_first_caption_to_1024(fake_telegram_client):
     assert len(media[0]["caption"]) == 1024
     assert media[0]["caption"].startswith("📸 Fotos da semana\n")
     assert media[0]["caption"].endswith("…")
+
+
+# --- parse_mode (HTML) and tag-safe chunking --------------------------------
+
+
+def test_send_message_parse_mode_reaches_request_body(fake_telegram_client):
+    client = fake_telegram_client()
+
+    send_message("1", "hi", token="T", client=client, parse_mode="HTML")
+    send_message("1", "hi", token="T", client=client)
+
+    assert client.calls[0]["json"] == {
+        "chat_id": "1",
+        "text": "hi",
+        "parse_mode": "HTML",
+    }
+    # Plain sends keep the exact old body: no parse_mode key at all.
+    assert client.calls[1]["json"] == {"chat_id": "1", "text": "hi"}
+
+
+def _anchors(count):
+    """One long single-line HTML text: no newlines, so cuts land in tags."""
+    return " ".join(
+        f'<a href="https://example.test/{index}/item">item {index:03d} filler</a>'
+        for index in range(count)
+    )
+
+
+def test_chunk_text_html_never_splits_a_tag_or_anchor():
+    parts = telegram.chunk_text(_anchors(150), parse_mode="HTML")
+
+    assert len(parts) > 1  # the fixture is genuinely over the limit
+    closed = 0
+    for part in parts:
+        assert len(part) <= telegram.TELEGRAM_LIMIT
+        assert part.rfind("<") <= part.rfind(">")  # ends outside any tag
+        assert part.count("<a ") == part.count("</a>")  # anchors stay whole
+        closed += part.count("</a>")
+    assert closed == 150  # nothing lost on the way
+
+
+def test_chunk_text_html_never_splits_a_character_reference():
+    original = "x" * 4094 + "&amp;" + "y" * 10
+
+    parts = telegram.chunk_text(original, parse_mode="HTML")
+
+    assert "".join(parts) == original  # nothing lost or duplicated
+    assert all(len(part) <= telegram.TELEGRAM_LIMIT for part in parts)
+    # The entity lands whole inside one chunk, never across a boundary.
+    assert any("&amp;" in part for part in parts)
+    assert not any(re.search(r"&[a-zA-Z0-9#]*$", part) for part in parts)
+
+
+def test_send_message_chunked_parts_keep_parse_mode(fake_telegram_client):
+    client = fake_telegram_client()
+
+    send_message("1", _anchors(150), token="T", client=client, parse_mode="HTML")
+
+    assert len(client.calls) >= 2
+    for call in client.calls:
+        assert call["json"]["parse_mode"] == "HTML"
+        part = call["json"]["text"]
+        assert len(part) <= telegram.TELEGRAM_LIMIT
+        assert part.count("<a ") == part.count("</a>")

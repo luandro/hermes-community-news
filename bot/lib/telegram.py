@@ -139,11 +139,23 @@ def _post(
     return body
 
 
-def chunk_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
-    """Split ``text`` into parts that fit Telegram's message limit."""
+def chunk_text(
+    text: str, limit: int = TELEGRAM_LIMIT, parse_mode: str | None = None
+) -> list[str]:
+    """Split ``text`` into parts that fit Telegram's message limit.
+
+    With ``parse_mode="HTML"`` a cut never lands inside a ``<...>`` tag,
+    between an ``<a ...>`` and its closing ``</a>``, nor inside a character
+    reference (``&...;``): Telegram rejects any message whose HTML is split
+    mid-tag or mid-entity, so a chunk boundary that would do that is moved
+    back to the start of the tag/element/reference.  The moved fragment is
+    never discarded -- it starts the next chunk.  (Anchors are not nested
+    in the messages this project sends.)
+    """
     text = text or ""
     if len(text) <= limit:
         return [text]
+    html_mode = parse_mode == "HTML"
     parts: list[str] = []
     remaining = text
     while len(remaining) > limit:
@@ -152,6 +164,27 @@ def chunk_text(text: str, limit: int = TELEGRAM_LIMIT) -> list[str]:
             cut = remaining.rfind(" ", 0, limit)
         if cut <= 0:
             cut = limit
+        if html_mode:
+            # A character reference opened but not terminated before the
+            # cut (an '&' with no ';' after it) would split the entity
+            # across two messages; back up to before the '&'.  Ordered
+            # first: the tag and anchor guards below only move the cut
+            # further back, past any '&' inside the element they protect.
+            ampersand = remaining.rfind("&", 0, cut)
+            if ampersand > remaining.rfind(";", 0, cut):
+                cut = ampersand
+            # A '<' opened after the last '>': the cut would split that tag.
+            if remaining.rfind("<", 0, cut) > remaining.rfind(">", 0, cut):
+                cut = remaining.rfind("<", 0, cut)
+            # An anchor opened but not closed before the cut would straddle
+            # two messages; back up to before its opening tag.
+            if remaining.rfind("<a ", 0, cut) > remaining.rfind("</a>", 0, cut):
+                cut = remaining.rfind("<a ", 0, cut)
+            if cut <= 0:
+                raise TelegramError(
+                    f"cannot chunk HTML message: one element spans more "
+                    f"than {limit} characters"
+                )
         parts.append(remaining[:cut].rstrip())
         remaining = remaining[cut:].lstrip("\n")
     if remaining:
@@ -166,16 +199,23 @@ def send_message(
     token: str | None = None,
     client: httpx.Client | None = None,
     timeout: float = 30.0,
+    parse_mode: str | None = None,
 ) -> str:
     """Send ``text`` to ``chat_id``, chunking if needed.
+
+    ``parse_mode`` (e.g. ``"HTML"``) is included in every request body --
+    chunked parts keep it -- and HTML chunks never split a tag.
 
     Returns the id of the last message sent (as a string).
     """
     message_ids: list[str] = []
-    for part in chunk_text(text):
+    for part in chunk_text(text, parse_mode=parse_mode):
+        payload: dict = {"chat_id": chat_id, "text": part}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         body = _post(
             "sendMessage",
-            {"chat_id": chat_id, "text": part},
+            payload,
             token=token,
             client=client,
             timeout=timeout,
