@@ -29,6 +29,7 @@ if str(ROOT) not in sys.path:
 
 from lib import accessibility, config, db, llm, telegram  # noqa: E402
 from lib.select import claim_post, daily_window, finish_post, select_daily  # noqa: E402
+from lib.textutil import display_source_name  # noqa: E402
 from lib.util import iso_utc  # noqa: E402
 
 log = logging.getLogger("post_daily")
@@ -55,7 +56,10 @@ def format_item(item: dict[str, Any]) -> str:
         lines.append(str(item["url"]))
     meta = []
     if item.get("source_name"):
-        meta.append(str(item["source_name"]))
+        # Stored source names may carry an internal feed label after a
+        # dash ("Agência Brasil — Últimas"); the same shared cleanup the
+        # weekly meta uses keeps it off the channel.
+        meta.append(display_source_name(str(item["source_name"])))
     if item.get("theme_name"):
         meta.append(str(item["theme_name"]))
     if item.get("score") is not None:

@@ -8,6 +8,13 @@ import unicodedata
 
 _PUNCT_RE = re.compile(r"[^\w\s]+", re.UNICODE)
 _SPACE_RE = re.compile(r"\s+")
+# A stored source name may carry internal feed labels after spaced dashes
+# ("Agência Brasil — Últimas", "Foo — Bar — Baz"); they must never reach a
+# rendered message.  The segment may itself contain dashes (nested spaced
+# segments, "Meio-Ambiente"), so everything from the FIRST spaced dash on
+# is one trailing suffix.  A dash with no spaces around it ("Foo-Bar") is
+# part of the label and never matches.
+_SOURCE_DASH_SUFFIX_RE = re.compile(r"\s+[—–-]\s+.+$")
 
 
 def strip_accents(text: str) -> str:
@@ -84,3 +91,19 @@ def strip_html(text: str | None) -> str:
     text = re.sub(r"<[^>]+>", " ", str(text))
     text = html.unescape(text)
     return _SPACE_RE.sub(" ", text).strip()
+
+
+def display_source_name(name: str | None) -> str:
+    """Render-time display name for a stored source name.
+
+    Feed names sometimes carry internal table labels as trailing dash
+    segments (``Agência Brasil — Últimas``, ``Foo — Bar — Baz``); the
+    stored data stays raw, and every render (daily meta, weekly meta,
+    album captions) strips every trailing segment so only the public
+    outlet name goes on air.  A name without a spaced dash segment is
+    returned unchanged, and a hyphen with no spaces around it
+    (``Foo-Bar``) is part of the label.
+    """
+    if not name:
+        return ""
+    return _SOURCE_DASH_SUFFIX_RE.sub("", str(name))

@@ -98,3 +98,10 @@ Also deferred to phase 2: JPEG dimension check (SOF walk).
   scripts/setup_canora.sh is re-run. Fix: move runtime dirs under
   runtime_root() in dev (model dir env override already exists), then
   re-stage. Not blocking v1.2.0.
+
+- (weekly gate, filed 2026-12-14 from Opus APPROVE follow-ups): a run
+  killed during the <=120s review-gate window never reaches finish_post,
+  so the weekly row stays 'sending' and claim_post skips the period
+  forever (only 'failed' rows are recovered). Fix: recover stale
+  'sending' rows in claim_post (e.g. age > 3x gate timeout) instead of
+  refusing them.

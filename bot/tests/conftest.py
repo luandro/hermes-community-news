@@ -38,6 +38,19 @@ def _isolated_runtime(monkeypatch, tmp_path):
     monkeypatch.delenv("CN_TRUSTED_FORWARD", raising=False)
 
 
+@pytest.fixture(autouse=True)
+def _weekly_review_off(monkeypatch):
+    """Default the weekly review gate OFF for tests, not for production.
+
+    Production ships with ``CN_WEEKLY_REVIEW`` on: the recap is previewed to
+    the maintainer DM and must pass the senior gate before the channel send.
+    Tests that exercise the send machinery rather than the gate pin the old
+    flow here; ``tests/test_weekly_review.py`` re-enables it explicitly.
+    """
+    monkeypatch.setenv("CN_WEEKLY_REVIEW", "0")
+    monkeypatch.delenv("CN_MAINTAINER_DM_ID", raising=False)
+
+
 class FakeResponse:
     """Minimal httpx.Response stand-in for the Telegram API."""
 

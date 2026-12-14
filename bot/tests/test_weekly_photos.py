@@ -521,3 +521,24 @@ def test_weekly_photos_caps_album_at_ten_photos(conn, monkeypatch):
         "SELECT status FROM posts WHERE kind = 'weekly_photos'"
     ).fetchone()
     assert row["status"] == "sent"
+
+
+def test_photo_captions_strip_internal_feed_suffix(monkeypatch):
+    """The album caption is a channel render: no internal feed names there."""
+    monkeypatch.setattr(
+        post_weekly, "_download_photo", lambda url: JPEG_BYTES
+    )
+    items = [
+        {
+            "title_pt": "Manchete",
+            "images": json.dumps(["https://img.test/a.jpg"]),
+            "source_name": "Agência Brasil — Últimas",
+        }
+    ]
+
+    photos = post_weekly._collect_photos(items)
+
+    assert len(photos) == 1
+    _data, _filename, caption = photos[0]
+    assert caption == "📸 Fotos da semana\n1 · Manchete — Agência Brasil"
+    assert "Últimas" not in caption
