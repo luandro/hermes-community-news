@@ -21,6 +21,24 @@ warning (never exit 1), a definite upload rejection marks the claim
 ``failed`` for a same-week rerun and an ambiguous outcome closes it as
 ``sent`` so a maybe-live voice note is never re-uploaded.
 
+Before ANY channel send, the recap goes through the review gate: the
+rendered text is previewed to the maintainer DM and reviewed by the
+``claude`` CLI against the channel standards; only an ``APPROVE`` verdict
+lets the sends happen.  Anything else (``REQUEST_CHANGES``, a missing
+verdict, a CLI failure or timeout) keeps the channel untouched, marks the
+weekly claim ``failed`` so a rerun re-previews, tells the maintainer in
+the DM and exits non-zero.
+
+Environment:
+
+- ``CN_WEEKLY_REVIEW``: the review gate, default ON.  ``0``/``false``
+  restores the direct channel send (no DM preview, no gate).
+- ``CN_MAINTAINER_DM_ID``: the maintainer chat id that receives the recap
+  preview and every gate notice (a bare numeric user id works).  Required
+  when the gate is on: without it nothing is posted and the run exits 1.
+- ``CN_WEEKLY_PHOTOS`` / ``CN_WEEKLY_PODCAST``: media follow-ups, default
+  on; ``0``/``false`` disables each.
+
 Usage::
 
     python bin/post_weekly.py --dry-run
@@ -35,6 +53,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -53,9 +72,41 @@ from lib.select import (  # noqa: E402
     select_weekly,
     weekly_window,
 )
+from lib.textutil import display_source_name  # noqa: E402
 from lib.util import iso_utc, parse_iso  # noqa: E402
 
 _SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+
+# Weekday words (accented and plain, with or without "-feira") that make a
+# "nesta/neste <weekday>" phrase a relative date.
+_WEEKDAY_WORD = (
+    r"(?:(?:segunda|ter[çc]a|quarta|quinta|sexta)(?:-feira)?|s[áa]bado|domingo)"
+)
+# "nesta sexta-feira (4)" reads as THIS Friday once the recap is live, but
+# the recap is compiled before it posts: demote the demonstrative so the
+# phrase stays correct whenever it goes out.  Purely textual -- the weekday
+# and the tense around it are untouched.  Weekly only; the daily digest is
+# rendered and sent in one step, so its "nesta ..." is still true.
+_NESTA_WEEKDAY_RE = re.compile(
+    rf"\bnest[ae](?=\s+{_WEEKDAY_WORD}\b)", re.IGNORECASE
+)
+
+
+def demote_nesta_weekday(text: str | None) -> str:
+    """Demote ``nesta/neste <weekday>`` to ``na/no <weekday>`` (see above)."""
+
+    def _replace(match: re.Match[str]) -> str:
+        word = match.group(0)
+        replacement = "na" if word.lower().endswith("a") else "no"
+        if word.isupper():
+            return replacement.upper()
+        if word[:1].isupper():
+            return replacement.capitalize()
+        return replacement
+
+    if not text:
+        return ""
+    return _NESTA_WEEKDAY_RE.sub(_replace, str(text))
 
 # Photos only follow a text recap sent at most this long ago; an older recap
 # (e.g. a manual rerun days later) gets no album.  Module-level so tests and
@@ -94,7 +145,13 @@ def first_sentence(text: str | None) -> str:
 
 
 def _meta(item: dict[str, Any]) -> str:
-    parts = [str(item[key]) for key in ("source_name", "theme_name") if item.get(key)]
+    # Only the stored SOURCE name carries internal feed labels; the theme
+    # name is curated and renders as-is.
+    parts = []
+    if item.get("source_name"):
+        parts.append(display_source_name(str(item["source_name"])))
+    if item.get("theme_name"):
+        parts.append(str(item["theme_name"]))
     return " · ".join(parts)
 
 
@@ -136,7 +193,10 @@ def build_recap(
     media steps instead of the untrimmed selection.
     """
     items = list(items)
-    summaries = [first_sentence(item.get("summary_pt")) for item in items]
+    summaries = [
+        demote_nesta_weekday(first_sentence(item.get("summary_pt")))
+        for item in items
+    ]
     header = f"📰 Resumo da semana ({start:%d/%m}–{end:%d/%m})"
 
     def render(linked: bool = True) -> str:
@@ -235,6 +295,191 @@ def build_message(
 def weekly_photos_enabled() -> bool:
     """``CN_WEEKLY_PHOTOS`` defaults to on; ``0``/``false`` disable it."""
     return os.environ.get(PHOTOS_ENV, "").strip().lower() not in {"0", "false"}
+
+
+# --- the review gate: DM preview + senior approval before any channel send --
+
+REVIEW_ENV = "CN_WEEKLY_REVIEW"
+MAINTAINER_DM_ENV = "CN_MAINTAINER_DM_ID"
+GATE_TIMEOUT_SECONDS = 120.0
+# ``subprocess.TimeoutExpired`` embeds the whole command line — and the
+# review prompt carries the recap — so an unbounded rendering floods the
+# maintainer DM (the notice repeats the error in its reason and detail).
+GATE_ERROR_TEXT_LIMIT = 200
+# A verdict line: the exact verdict word (an optional "Verdict:" label in
+# front) followed by end-of-line or punctuation — never by another word
+# glued with a space, which is the reviewer deliberating ("APPROVE or
+# REQUEST_CHANGES? Checking") rather than deciding.
+_VERDICT_LINE_RE = re.compile(
+    r"(?:verdict\s*:\s*)?(APPROVE|REQUEST_CHANGES)\b\s*(?:$|[:;,.!].*)",
+    re.IGNORECASE,
+)
+
+_REVIEW_PROMPT = """\
+You are the senior editor gating what a Telegram channel publishes.  The
+channel only receives finished products, and this weekly recap is the last
+check before it goes out.
+
+Channel standards for the recap:
+- neutral, warm pt-BR addressing the reader as "você";
+- no slang, no opinions, no editorializing;
+- no facts beyond what the item summaries state;
+- no internal plumbing may leak (feed names, system labels, debug text);
+- links are clean http(s) anchors on the titles.
+
+Weekly recap to review (Telegram HTML):
+
+---
+
+{message}
+
+---
+
+Reply with a single line starting with APPROVE or REQUEST_CHANGES.\
+"""
+
+
+def weekly_review_enabled() -> bool:
+    """``CN_WEEKLY_REVIEW`` defaults to on; ``0``/``false`` disable it."""
+    return os.environ.get(REVIEW_ENV, "").strip().lower() not in {"0", "false"}
+
+
+def maintainer_dm_id() -> str | None:
+    """The maintainer chat id for previews and gate notices, if configured."""
+    value = os.environ.get(MAINTAINER_DM_ENV, "").strip()
+    return value or None
+
+
+def _run_claude_review(review_prompt: str) -> str:
+    """Run the senior-review ``claude`` CLI; return its output text.
+
+    The ambient ``ANTHROPIC_*`` variables are unset so the review always
+    runs on the pinned account.  Any failure (binary missing, crash,
+    :class:`subprocess.TimeoutExpired` past ``GATE_TIMEOUT_SECONDS``)
+    raises; the gate treats every exception as a rejection, so the channel
+    never sees an unreviewed recap.
+    """
+    completed = subprocess.run(
+        [
+            "env", "-u", "ANTHROPIC_AUTH_TOKEN", "-u", "ANTHROPIC_BASE_URL",
+            "claude", "-p", review_prompt,
+            "--model", "opus",
+            "--effort", "low",
+            "--max-budget-usd", "0.75",
+            "--allowedTools", "",
+            # Reviewer isolation: no MCP servers and no settings files from
+            # this machine's user/project/local config — only the flags here.
+            "--strict-mcp-config",
+            "--setting-sources", "",
+            "--output-format", "text",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=GATE_TIMEOUT_SECONDS,
+        check=False,
+    )
+    return completed.stdout or completed.stderr or ""
+
+
+def _gate_error_text(exc: Exception) -> str:
+    """One bounded rendering of a gate failure, reused by every DM field."""
+    return f"{type(exc).__name__}: {exc}"[:GATE_ERROR_TEXT_LIMIT]
+
+
+def _verdict_from_output(output: str | None) -> str | None:
+    """The verdict word opening its own non-empty line, exactly.
+
+    A verdict line is the verdict word (optionally behind a ``Verdict:``
+    label) followed by end-of-line or punctuation and commentary —
+    ``REQUEST_CHANGES: datas relativas envelhecem`` counts.  Anything
+    else — deliberation (``APPROVE or REQUEST_CHANGES? Checking``),
+    longer words (``APPROVED``), mid-sentence mentions — is no verdict,
+    so the gate fails closed.  The first verdict line decides.
+    """
+    if not output:
+        return None
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        match = _VERDICT_LINE_RE.fullmatch(stripped)
+        if match:
+            return match.group(1).upper()
+    return None
+
+
+def _review_gate(conn, post_id: int, period: str, text: str) -> bool:
+    """Preview the recap to the maintainer DM, then run the senior gate.
+
+    Returns ``True`` only on an ``APPROVE`` verdict.  Every other outcome
+    (a ``REQUEST_CHANGES`` verdict, a missing verdict, a CLI failure or
+    timeout, even a failed preview send) keeps the channel untouched: the
+    weekly claim is marked ``failed`` so a rerun re-previews after the
+    issue is fixed, the maintainer hears about it in the DM, and the
+    caller exits non-zero.  Photos and the podcast are the caller's next
+    steps, so a rejection never reaches them either.
+    """
+    dm_id = maintainer_dm_id()
+    if dm_id is None:  # defensive: main() refuses earlier when missing
+        finish_post(conn, post_id, "failed")
+        print(
+            "error: CN_MAINTAINER_DM_ID is not set; cannot preview the "
+            "weekly recap",
+            file=sys.stderr,
+        )
+        return False
+
+    preview = (
+        f"Prévia do resumo semanal {period} — ainda não publicado no "
+        f"canal; a revisão de qualidade roda a seguir.\n\n{text}"
+    )
+    try:
+        telegram.send_message(dm_id, preview, parse_mode="HTML")
+    except Exception as exc:
+        finish_post(conn, post_id, "failed")
+        print(
+            f"error: weekly {period} maintainer preview failed: {exc}",
+            file=sys.stderr,
+        )
+        return False
+
+    gate_error: str | None = None
+    output = ""
+    try:
+        output = _run_claude_review(_REVIEW_PROMPT.format(message=text))
+    except Exception as exc:  # CLI missing, crash, timeout: never post
+        gate_error = _gate_error_text(exc)
+    verdict = _verdict_from_output(output)
+
+    if verdict == "APPROVE":
+        print(f"weekly {period}: review gate approved the recap")
+        return True
+
+    if gate_error is not None:
+        reason = f"a revisão falhou ao rodar ({gate_error})"
+    elif verdict is None:
+        reason = "a revisão não devolveu um veredito (esperava APPROVE)"
+    else:
+        reason = "a revisão pediu mudanças"
+    detail = (output or gate_error or "").strip()[-2000:]
+    notice = (
+        f"O resumo semanal {period} NÃO foi publicado no canal: {reason}. "
+        f"Veredito: {verdict or 'ausente'}\n\n{detail}"
+    )
+    try:
+        telegram.send_message(dm_id, notice)
+    except Exception as exc:  # the channel stays clean whatever happens
+        print(
+            f"warning: weekly {period} rejection notice failed: {exc}",
+            file=sys.stderr,
+        )
+    finish_post(conn, post_id, "failed")
+    print(
+        f"error: weekly {period} review gate rejected the recap "
+        f"(verdict: {verdict or 'none'})",
+        file=sys.stderr,
+    )
+    return False
 
 
 def _stored_selection_ids(conn, period: str) -> list[int] | None:
@@ -376,7 +621,7 @@ def _collect_photos(items: list[dict[str, Any]]) -> list[tuple[bytes, str, str]]
         if kind is None:
             continue
         title = item.get("title_pt") or item.get("title") or "(sem título)"
-        source = item.get("source_name") or ""
+        source = display_source_name(item.get("source_name"))
         caption = f"{index} · {title} — {source}" if source else f"{index} · {title}"
         extension = "jpg" if kind == "jpeg" else kind
         photos.append((data, f"weekly-{index}.{extension}", caption))
@@ -589,6 +834,15 @@ def main(argv: list[str] | None = None) -> int:
         if not chat_id:
             print("error: CN_CHANNEL_ID is not set", file=sys.stderr)
             return 1
+        if weekly_review_enabled() and maintainer_dm_id() is None:
+            # No maintainer DM means no preview and no gate: refuse to post
+            # rather than send something unreviewed to the channel.
+            print(
+                "error: CN_MAINTAINER_DM_ID is not set; the weekly review "
+                "gate cannot preview the recap (nothing was posted)",
+                file=sys.stderr,
+            )
+            return 1
 
         post_id = claim_post(conn, "weekly", period, chat_id)
         if post_id is None:
@@ -602,6 +856,23 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             text, retained = build_recap(items, start_local, end_local)
+        except Exception as exc:
+            # Remove the claim so a later run (or a manual retry) can send.
+            conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
+            conn.commit()
+            print(f"error: weekly {period} build failed: {exc}", file=sys.stderr)
+            return 1
+
+        # The channel only receives finished products: maintainer DM
+        # preview first, then the senior gate, and only an APPROVE verdict
+        # reaches the sends below.  A rejection has already marked the
+        # claim ``failed`` (a rerun re-previews) and exited non-zero.
+        if weekly_review_enabled() and not _review_gate(
+            conn, post_id, period, text
+        ):
+            return 1
+
+        try:
             message_id = telegram.send_message(chat_id, text, parse_mode="HTML")
         except Exception as exc:
             # Remove the claim so a later run (or a manual retry) can send.

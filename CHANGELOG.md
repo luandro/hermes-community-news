@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.2 (2026-12-14)
+
+Channel-quality gate (dev `668afff`): the channel only receives finished
+products. The weekly recap is previewed to the maintainer's DM and
+approved by a senior Opus review before any channel send — fail-closed
+(rejection, timeout or CLI error posts nothing and marks the claim
+failed). Render cleanups from the first quality review: stale relative
+dates ("nesta sexta-feira" → "na sexta-feira"), feed-name suffixes
+stripped ("Agência Brasil — Últimas" → "Agência Brasil") in text, daily
+meta and album captions. 31 new tests; 623 green.
+
 ## v1.2.1 (2026-12-12)
 
 Fix: recap titles now link to the original articles (dev `c1c7184`) — the v1.2.0 entry

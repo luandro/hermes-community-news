@@ -1,4 +1,10 @@
-from lib.textutil import normalize_title, similarity, strip_html, theme_match
+from lib.textutil import (
+    display_source_name,
+    normalize_title,
+    similarity,
+    strip_html,
+    theme_match,
+)
 
 
 def test_normalize_title_strips_case_accents_and_punctuation():
@@ -72,3 +78,32 @@ def test_trans_does_not_match_transporte():
     kws = next(t for t in themes if t["name"] == "Gênero")["keywords"]
     assert theme_match("Transporte público e transição energética", kws) == 0.0
     assert theme_match("Direitos de pessoas trans", kws) == 0.5
+
+
+# --- display_source_name (weekly v1.2.2: no internal feed names on air) -----
+
+
+def test_display_source_name_strips_trailing_internal_feed_suffix():
+    assert display_source_name("Agência Brasil — Últimas") == "Agência Brasil"
+    assert display_source_name("Agencia Brasil - Ultimas") == "Agencia Brasil"
+    assert display_source_name("G1 – Política") == "G1"
+
+
+def test_display_source_name_without_dash_suffix_is_unchanged():
+    assert display_source_name("Agência IBGE") == "Agência IBGE"
+    assert display_source_name("Fonte A") == "Fonte A"
+    # A hyphen inside the name (no spaces around it) is part of the label.
+    assert display_source_name("Foo-Bar") == "Foo-Bar"
+
+
+def test_display_source_name_empty_and_none():
+    assert display_source_name("") == ""
+    assert display_source_name(None) == ""
+
+
+def test_display_source_name_strips_all_trailing_dash_segments():
+    assert display_source_name("Foo — Bar — Baz") == "Foo"
+
+
+def test_display_source_name_segment_may_contain_unspaced_hyphens():
+    assert display_source_name("G1 — Meio-Ambiente") == "G1"

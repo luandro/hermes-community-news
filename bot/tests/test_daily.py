@@ -742,3 +742,27 @@ def test_post_daily_reports_gate_excluded_count(
     assert post_daily.main([]) == 0
     output = capsys.readouterr().out
     assert "no qualifying items today (gate excluded 1)" in output
+
+
+# --- weekly v1.2.2 render rules and the daily pin ----------------------------
+
+
+def test_format_item_pins_daily_render_rules():
+    """The daily digest keeps relative dates but shares the source cleanup.
+
+    The weekday demotion is a weekly-only fix (the weekly recap is compiled
+    before posting and goes stale); the daily meta line strips the internal
+    feed-name suffix with the same shared helper the weekly meta uses.
+    """
+    item = {
+        "title_pt": "Manchete",
+        "summary_pt": "Audiência acontece nesta sexta-feira (4). Segunda frase.",
+        "source_name": "Agência Brasil — Últimas",
+        "theme_name": "Tema",
+    }
+
+    text = post_daily.format_item(item)
+
+    assert "nesta sexta-feira (4)" in text  # NOT demoted in the daily
+    assert "Agência Brasil — Últimas" not in text
+    assert "Agência Brasil · Tema" in text

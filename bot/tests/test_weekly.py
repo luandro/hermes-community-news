@@ -517,3 +517,80 @@ def test_post_weekly_text_send_uses_parse_mode_html(
     assert method == "sendMessage"
     assert payload.get("parse_mode") == "HTML"
     assert '<a href="https://example.test/article/9">PT Linkada</a>' in payload["text"]
+
+
+# --- weekly v1.2.2: stale relative dates and internal feed names ------------
+
+
+def test_build_message_demotes_nesta_weekday_in_summaries():
+    """``nesta sexta-feira (4)`` goes stale by posting time; demote to ``na``.
+
+    The recap is compiled before it is posted, so a relative date reads as
+    THIS week at posting time.  The demotion is purely textual: the weekday
+    and the tense around it are untouched.
+    """
+    items = [
+        {
+            "title_pt": "Manchete",
+            "summary_pt": (
+                "Audiência pública acontece nesta sexta-feira (4) em Belém. "
+                "Segunda frase ignorada."
+            ),
+            "source_name": "Fonte",
+        }
+    ]
+
+    text = post_weekly.build_message(items, *_window_datetimes())
+
+    assert "na sexta-feira (4) em Belém" in text
+    assert "nesta sexta-feira" not in text
+
+
+@pytest.mark.parametrize(
+    "summary,expected",
+    [
+        ("Evento nesta segunda-feira (7).", "na segunda-feira (7)"),
+        ("Sessão Nesta Terça-Feira às 10h.", "Na Terça-Feira às 10h"),
+        ("Reunião nesta terca-feira (2).", "na terca-feira (2)"),
+        ("Plenária NESTA QUARTA (5).", "NA QUARTA (5)"),
+        ("Caminhada neste sábado (6).", "no sábado (6)"),
+        ("Feira neste domingo (7).", "no domingo (7)"),
+        ("Coleta nesta quinta.", "na quinta."),
+    ],
+)
+def test_build_message_demotion_variants(summary, expected):
+    items = [{"title_pt": "Manchete", "summary_pt": summary}]
+
+    text = post_weekly.build_message(items, *_window_datetimes())
+
+    assert expected in text
+
+
+def test_build_message_keeps_nesta_before_non_weekdays():
+    items = [
+        {
+            "title_pt": "Manchete",
+            "summary_pt": "A cerca desta cidade e nesta região nada muda. Ok.",
+        }
+    ]
+
+    text = post_weekly.build_message(items, *_window_datetimes())
+
+    assert "nesta região" in text
+    assert "desta cidade" in text
+
+
+def test_build_message_strips_internal_feed_suffix_from_source():
+    items = [
+        {
+            "title_pt": "Manchete",
+            "summary_pt": "Frase.",
+            "source_name": "Agência Brasil — Últimas",
+            "theme_name": "Tema",
+        }
+    ]
+
+    text = post_weekly.build_message(items, *_window_datetimes())
+
+    assert "Agência Brasil · Tema" in text
+    assert "Últimas" not in text
